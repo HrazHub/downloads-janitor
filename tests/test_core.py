@@ -296,7 +296,7 @@ class MonthGroupingTests(JanitorTestCase):
 
         plan = core.scan_folder(self.downloads, group_by="month")
         self.assertEqual(plan.group_by, "month")
-        dest = {item.src.name: item.dst.relative_to(self.downloads).as_posix() for item in plan.items}
+        dest = {item.src.name: item.dst.relative_to(plan.folder).as_posix() for item in plan.items}
         self.assertEqual(dest["photo.jpg"], "2026-01/photo.jpg")
         self.assertEqual(dest["clip.mp4"], "2026-03/clip.mp4")
         self.assertEqual(dest["mystery.xyz"], "2026-01/mystery.xyz")
