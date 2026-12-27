@@ -1,0 +1,130 @@
+# Downloads Janitor
+
+[![CI](https://github.com/HrazHub/downloads-janitor/actions/workflows/ci.yml/badge.svg)](https://github.com/HrazHub/downloads-janitor/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/HrazHub/downloads-janitor)](https://github.com/HrazHub/downloads-janitor/releases/latest)
+
+A tiny offline Windows desktop app (single `.exe`, no installer, no Python needed) that tidies a folder — usually **Downloads** — without ever deleting or overwriting anything. It updates itself from GitHub Releases.
+
+> **Download:** grab `DownloadsJanitor.exe` from the [latest release](https://github.com/HrazHub/downloads-janitor/releases/latest) and double-click it.
+
+## What it does
+
+1. **Preview first.** Pick a folder and hit *Scan folder*. You get a table of every planned move — nothing on disk changes yet.
+2. **Sort by type.** Files sitting directly in the chosen folder are filed into category sub-folders:
+
+   | Folder | Extensions (examples) |
+   | --- | --- |
+   | `Images` | jpg, jpeg, png, gif, bmp, webp, svg, heic, avif, psd, raw, … |
+   | `Documents` | pdf, doc(x), xls(x), ppt(x), txt, md, csv, epub, … |
+   | `Videos` | mp4, mkv, avi, mov, wmv, webm, m4v, … |
+   | `Audio` | mp3, wav, flac, aac, ogg, m4a, opus, … |
+   | `Archives` | zip, rar, 7z, tar, gz, xz, iso, … |
+   | `Installers` | exe, msi, msix, appx |
+   | `Code` | py, js, ts, json, html, css, c, cpp, java, cs, go, rs, sh, ps1, yml, … |
+
+   Files with unknown extensions stay exactly where they are.
+3. **Set aside exact duplicates.** Files with identical content (SHA-256 match, same size) are moved to `_Duplicates\`. The earliest-modified copy is kept and filed normally; copies set aside are never deleted.
+4. **Pick and choose.** Click a checkbox (or double-click a row, or press Space) to exclude anything you want left alone. *Select all* / *Select none* are in the toolbar.
+5. **Apply — and undo in one click.** Every applied run is journaled. *Undo last run* moves the files back and removes folders it created if they are empty.
+
+## Automatic updates
+
+The app keeps itself current using public GitHub Releases — no accounts, tokens, or servers involved.
+
+- **On startup** it quietly asks `https://api.github.com/repos/HrazHub/downloads-janitor/releases/latest` whether a newer version exists. Offline? It just carries on, silently.
+- When a newer release is published, an **update banner** appears ("Update available — Downloads Janitor vX.Y.Z is ready to install"), and the header link changes from `v1.0.0 · Check for updates` to `v1.0.0 → vX.Y.Z available`.
+- Clicking **Install update** (or the header link, or *Check for updates* at any time) shows the release notes and asks for confirmation.
+- The app downloads the `DownloadsJanitor.exe` asset from the release, verifies its size and **SHA-256 digest** (the digest recorded by GitHub for the asset), then hands off to a small hidden PowerShell helper.
+- The app exits, the helper waits for the running exe to be released, copies the new exe over it (with retries), and relaunches it. Your files and undo history are untouched.
+- Downloads are cached in `%TEMP%\DownloadsJanitor\updates\` (override with `JANITOR_UPDATE_DIR`), so a retry reuses an already verified download. A bad checksum is rejected and discarded.
+- Updates are only installed by the packaged `.exe`; a source checkout shows the banner and notes but won't try to replace itself.
+- Update checks run only when you open the app or click the link — never in the background while it's closed.
+
+## Safety rules
+
+- **Moves only** — there is no delete function anywhere in the app.
+- **Never overwrites** — if the destination name already exists (or appeared after scanning), the file gets a ` (1)`, ` (2)`, … suffix instead.
+- **Top level only** — sub-folders in the chosen folder (including ones from earlier runs) are never scanned or touched.
+- **Skips hidden/system junk** — dot-files, `desktop.ini`, `Thumbs.db` are ignored.
+- **Refuses dangerous targets** — drive roots and the Windows directory can't be scanned.
+- **Undo is careful** — if you created a new file with the same name as something being restored, that restore is skipped (not overwritten), reported, and kept so you can retry after fixing the conflict.
+
+The undo journal lives at `%APPDATA%\DownloadsJanitor\journal.json` (last 20 runs; override the folder with the `JANITOR_DATA_DIR` environment variable).
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `F5` / `Enter` in the folder box | Scan |
+| `Space` | Toggle the selected row(s) |
+| `Ctrl+A` | Select all rows |
+| Double-click a row / click its checkbox | Toggle that row |
+
+## Build from source
+
+Requires Python 3.10+ with Tkinter and PyInstaller (`pip install pyinstaller==6.14.0`).
+
+```powershell
+.\build.ps1            # builds dist\DownloadsJanitor.exe using the existing icon
+.\build.ps1 -Icon      # also re-renders assets\janitor.ico first
+```
+
+Output: a single ~10 MB `dist\DownloadsJanitor.exe` (one-file, windowed, with embedded icon and version info). Run `python main.py` to launch straight from source.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+36 unit tests cover categorization, duplicate grouping, name collisions, apply, partial failures, undo, undo conflicts, multi-run undo, corrupt-journal recovery, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
+
+## Releasing a new version
+
+Releases are automated by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
+
+1. Bump `__version__` in `janitor/__init__.py` and the two version numbers in `version_info.txt` (e.g. `1.1.0`).
+2. Add `release-notes/v1.1.0.md` with the highlights (optional — otherwise GitHub generates notes automatically).
+3. Commit, then tag and push:
+   ```powershell
+   git tag v1.1.0
+   git push origin v1.1.0
+   ```
+4. The workflow runs the tests on Windows, builds `DownloadsJanitor.exe`, writes `SHA256SUMS.txt`, and publishes the GitHub Release with both files attached.
+5. Running copies of the app discover the new release on their next launch (or via *Check for updates*) and offer to install it.
+
+Every push to `main` and every pull request runs tests and a build via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and uploads the exe as a build artifact.
+
+## Project layout
+
+```
+main.py                         entry point for the exe
+janitor/__init__.py             version, app name, GitHub repo slug
+janitor/core.py                 scanning, planning, apply/undo, journal (UI-independent)
+janitor/updater.py              GitHub release check, verified download, Windows swap helper
+janitor/gui.py                  Tkinter interface (thread-safe worker results via a queue)
+assets/make_icon.py             zero-dependency icon renderer (SDF + supersampling)
+assets/janitor.ico              app icon (16–256 px)
+assets/icon_preview.png         preview of the icon
+tests/test_core.py              core unit tests
+tests/test_updater.py           updater unit tests (incl. live install-helper test on Windows)
+build.ps1                       one-command PyInstaller build
+version_info.txt                Windows file properties for the exe
+release-notes/v1.0.0.md         release notes embedded into the GitHub release
+.github/workflows/ci.yml        tests + build on pushes and PRs
+.github/workflows/release.yml   tests + build + publish on v* tags
+dist/DownloadsJanitor.exe       locally built app (not committed)
+```
+
+## How it works (short version)
+
+- **Planning** groups files by size, hashes only same-size candidates, and picks the keeper per duplicate group by earliest modified time. Destination paths are reserved while planning so two items can never claim the same name.
+- **Applying** re-validates every move at the moment it happens (source still exists, destination still inside the folder, destination free) and records successful moves as paths relative to the folder. One bad file doesn't stop the rest; failures are listed per file.
+- **Undoing** pops the last run and walks the moves in reverse, cleaning up now-empty folders as it goes.
+- **Updating** reads `/releases/latest`, ignores drafts/prereleases and releases without a `DownloadsJanitor.exe` asset, compares dotted versions, downloads to a temp folder, verifies size + SHA-256, then spawns a hidden PowerShell helper that waits for the app's PID to exit, copies the new exe over the old one with retries, and restarts it.
+
+## Notes
+
+- Windows 10/11 (64-bit). The exe is unsigned, so SmartScreen may show a "Windows protected your PC" prompt on first run — choose **More info → Run anyway**.
+- Because one-file PyInstaller apps unpack themselves at launch, the first window may take a second or two to appear.
+- License: none declared yet — open an issue if you need one.

@@ -1,0 +1,275 @@
+"""Unit tests for janitor.core. Run: python -m unittest discover -s tests -v"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+from janitor import core
+
+
+class JanitorTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="janitor_test_"))
+        self.downloads = self.tmp / "Downloads"
+        self.downloads.mkdir()
+        self.data = self.tmp / "appdata"
+        self._old_data = os.environ.get("JANITOR_DATA_DIR")
+        os.environ["JANITOR_DATA_DIR"] = str(self.data)
+
+    def tearDown(self) -> None:
+        if self._old_data is None:
+            os.environ.pop("JANITOR_DATA_DIR", None)
+        else:
+            os.environ["JANITOR_DATA_DIR"] = self._old_data
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make(self, name: str, content: bytes | None = None, mtime: float | None = None) -> Path:
+        # Default content is unique per file so unrelated fixtures never look like duplicates.
+        if content is None:
+            content = f"content of {name}".encode()
+        path = self.downloads / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def names(self, folder: Path) -> set[str]:
+        return {p.name for p in folder.iterdir()}
+
+
+class ScanTests(JanitorTestCase):
+    def test_categories_and_unknown_extensions(self) -> None:
+        for name in ("photo.JPG", "report.pdf", "clip.mp4", "song.mp3", "pack.zip", "setup.exe", "script.py"):
+            self.make(name)
+        self.make("mystery.xyz")
+        self.make("noextension")
+        self.make(".hidden")
+
+        plan = core.scan_folder(self.downloads)
+        by_src = {item.src.name: item for item in plan.items}
+        self.assertEqual(by_src["photo.JPG"].category, "Images")
+        self.assertEqual(by_src["report.pdf"].category, "Documents")
+        self.assertEqual(by_src["clip.mp4"].category, "Videos")
+        self.assertEqual(by_src["song.mp3"].category, "Audio")
+        self.assertEqual(by_src["pack.zip"].category, "Archives")
+        self.assertEqual(by_src["setup.exe"].category, "Installers")
+        self.assertEqual(by_src["script.py"].category, "Code")
+        self.assertNotIn("mystery.xyz", by_src)
+        self.assertNotIn("noextension", by_src)
+        self.assertEqual(plan.organize_count, 7)
+        self.assertEqual(plan.untouched, 2)
+        self.assertEqual(plan.scanned, 9)  # hidden files are skipped entirely
+        # Scan must not change anything on disk.
+        self.assertIn("photo.JPG", self.names(self.downloads))
+        self.assertFalse((self.downloads / "Images").exists())
+
+    def test_duplicates_keep_oldest_and_set_aside_copies(self) -> None:
+        self.make("original.jpg", b"same-bytes", mtime=1_600_000_000)
+        self.make("copy one.jpg", b"same-bytes", mtime=1_600_000_100)
+        self.make("copy two.jpg", b"same-bytes", mtime=1_600_000_200)
+        self.make("different.jpg", b"other-bytes", mtime=1_600_000_000)
+
+        plan = core.scan_folder(self.downloads)
+        dupes = sorted(item.src.name for item in plan.items if item.action == "duplicate")
+        self.assertEqual(dupes, ["copy one.jpg", "copy two.jpg"])
+        org = [item for item in plan.items if item.action == "organize"]
+        self.assertEqual({item.src.name for item in org}, {"original.jpg", "different.jpg"})
+        for item in plan.items:
+            if item.action == "duplicate":
+                self.assertTrue(str(item.dst).endswith(str(Path("_Duplicates") / item.src.name)))
+                self.assertIn("original.jpg", item.note)
+
+    def test_same_content_different_sizes_never_grouped(self) -> None:
+        self.make("a.txt", b"abc")
+        self.make("b.txt", b"abcabc")
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual(plan.duplicate_count, 0)
+        self.assertEqual(plan.organize_count, 2)
+
+    def test_destination_name_collision_gets_suffix(self) -> None:
+        self.make("report.pdf", b"new")
+        self.make("Documents/report.pdf", b"already here")
+        self.make("Documents/report (1).pdf", b"also here")
+        plan = core.scan_folder(self.downloads)
+        item = plan.items[0]
+        self.assertEqual(item.dst.name, "report (2).pdf")
+        self.assertEqual(item.dst.parent.name, "Documents")
+
+    def test_existing_folders_are_never_scanned_as_sources(self) -> None:
+        self.make("Images/inner.png", b"inner")
+        self.make("loose.png", b"loose")
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual([item.src.name for item in plan.items], ["loose.png"])
+
+    def test_duplicate_detection_spans_unknown_extensions(self) -> None:
+        self.make("a.bin", b"blob", mtime=100)
+        self.make("b.bin", b"blob", mtime=200)
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual(plan.duplicate_count, 1)
+        self.assertEqual(plan.untouched, 1)  # the keeper is left where it is
+        self.assertEqual([i.src.name for i in plan.items], ["b.bin"])
+
+    def test_empty_folder(self) -> None:
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual(plan.items, [])
+        self.assertEqual(plan.scanned, 0)
+
+
+class ValidationTests(JanitorTestCase):
+    def test_rejects_missing_file_and_windows_dir(self) -> None:
+        with self.assertRaises(ValueError):
+            core.validate_folder(self.tmp / "nope")
+        with self.assertRaises(ValueError):
+            core.validate_folder(self.downloads / "file.txt")
+        (self.downloads / "file.txt").write_text("x")
+        with self.assertRaises(ValueError):
+            core.validate_folder(self.downloads / "file.txt")
+        root = Path(self.tmp.anchor)
+        with self.assertRaises(ValueError):
+            core.validate_folder(root)
+        windir = os.environ.get("WINDIR")
+        if windir:
+            with self.assertRaises(ValueError):
+                core.validate_folder(windir)
+
+
+class ApplyUndoTests(JanitorTestCase):
+    def test_apply_moves_files_and_undo_restores_everything(self) -> None:
+        files = {
+            "photo.jpg": b"jpeg-data",
+            "report.pdf": b"pdf-data",
+            "dup1.txt": b"same",
+            "dup2.txt": b"same",
+            "mystery.xyz": b"leave me",
+        }
+        for name, content in files.items():
+            self.make(name, content)
+        plan = core.scan_folder(self.downloads)
+        result = core.apply_items(self.downloads, plan.items)
+
+        self.assertEqual(result.errors, [])
+        self.assertEqual(result.moved, len(plan.items))
+        self.assertEqual(result.moved_duplicates, 1)
+        self.assertTrue((self.downloads / "Images" / "photo.jpg").is_file())
+        self.assertTrue((self.downloads / "Documents" / "report.pdf").is_file())
+        # Oldest of the two dupes (dup1.txt) is kept and filed normally; dup2.txt is set aside.
+        self.assertTrue((self.downloads / "Documents" / "dup1.txt").is_file())
+        self.assertTrue((self.downloads / "_Duplicates" / "dup2.txt").is_file())
+        self.assertTrue((self.downloads / "mystery.xyz").is_file())
+        # Nothing was lost.
+        for name, content in files.items():
+            matches = [p for p in self.downloads.rglob("*") if p.is_file() and p.read_bytes() == content]
+            self.assertTrue(matches, f"content of {name} vanished")
+
+        info = core.undo_info()
+        self.assertIsNotNone(info)
+        self.assertEqual(info["count"], 4)
+
+        undo = core.undo_last()
+        self.assertEqual(undo.failed, 0)
+        self.assertEqual(undo.restored, 4)
+        self.assertEqual(self.names(self.downloads), set(files))
+        for name, content in files.items():
+            self.assertEqual((self.downloads / name).read_bytes(), content)
+        # Created folders were cleaned up.
+        self.assertFalse((self.downloads / "Images").exists())
+        self.assertFalse((self.downloads / "Documents").exists())
+        self.assertFalse((self.downloads / "_Duplicates").exists())
+        self.assertIsNone(core.undo_info())
+
+    def test_apply_only_selected_items(self) -> None:
+        self.make("a.png", b"a")
+        self.make("b.png", b"b")
+        plan = core.scan_folder(self.downloads)
+        result = core.apply_items(self.downloads, [plan.items[0]])
+        self.assertEqual(result.moved, 1)
+        self.assertTrue((self.downloads / "Images" / "a.png").exists())
+        self.assertTrue((self.downloads / "b.png").exists())
+
+    def test_destination_created_after_scan_is_not_overwritten(self) -> None:
+        self.make("photo.jpg", b"new content")
+        plan = core.scan_folder(self.downloads)
+        (self.downloads / "Images").mkdir()
+        (self.downloads / "Images" / "photo.jpg").write_bytes(b"precious")
+        result = core.apply_items(self.downloads, plan.items)
+        self.assertEqual(result.errors, [])
+        self.assertEqual((self.downloads / "Images" / "photo.jpg").read_bytes(), b"precious")
+        self.assertEqual((self.downloads / "Images" / "photo (1).jpg").read_bytes(), b"new content")
+
+    def test_missing_source_is_reported_and_others_continue(self) -> None:
+        self.make("a.png", b"a")
+        b = self.make("b.png", b"b")
+        plan = core.scan_folder(self.downloads)
+        b.unlink()
+        result = core.apply_items(self.downloads, plan.items)
+        self.assertEqual(result.moved, 1)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("b.png", result.errors[0])
+        self.assertTrue((self.downloads / "Images" / "a.png").exists())
+
+    def test_items_outside_folder_are_rejected(self) -> None:
+        outside = self.tmp / "outside.txt"
+        outside.write_bytes(b"nope")
+        item = core.PlanItem("organize", "Documents", outside, self.downloads / "Documents" / "outside.txt", 4)
+        result = core.apply_items(self.downloads, [item])
+        self.assertEqual(result.moved, 0)
+        self.assertEqual(len(result.errors), 1)
+        self.assertTrue(outside.exists())
+
+    def test_undo_conflict_is_reported_and_kept_for_retry(self) -> None:
+        self.make("photo.jpg", b"data")
+        plan = core.scan_folder(self.downloads)
+        core.apply_items(self.downloads, plan.items)
+        # User puts a new file at the original location before undoing.
+        (self.downloads / "photo.jpg").write_bytes(b"new file")
+        undo = core.undo_last()
+        self.assertEqual(undo.restored, 0)
+        self.assertEqual(undo.failed, 1)
+        self.assertEqual((self.downloads / "photo.jpg").read_bytes(), b"new file")
+        self.assertTrue((self.downloads / "Images" / "photo.jpg").exists())
+        # Still available to retry once the conflict is removed.
+        self.assertEqual(core.undo_info()["count"], 1)
+        (self.downloads / "photo.jpg").unlink()
+        retry = core.undo_last()
+        self.assertEqual(retry.restored, 1)
+        self.assertEqual((self.downloads / "photo.jpg").read_bytes(), b"data")
+
+    def test_multiple_runs_undo_one_at_a_time(self) -> None:
+        self.make("a.png", b"a")
+        first = core.scan_folder(self.downloads)
+        core.apply_items(self.downloads, first.items)
+        self.make("b.pdf", b"b")
+        second = core.scan_folder(self.downloads)
+        core.apply_items(self.downloads, second.items)
+        self.assertEqual(core.undo_info()["count"], 1)
+        core.undo_last()
+        self.assertTrue((self.downloads / "b.pdf").exists())
+        self.assertFalse((self.downloads / "Documents" / "b.pdf").exists())
+        self.assertTrue((self.downloads / "Images" / "a.png").exists())  # first run still applied
+        self.assertEqual(core.undo_info()["count"], 1)
+        core.undo_last()
+        self.assertTrue((self.downloads / "a.png").exists())
+        self.assertFalse((self.downloads / "Images").exists())
+        self.assertIsNone(core.undo_info())
+
+    def test_corrupt_journal_is_ignored(self) -> None:
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "journal.json").write_text("{not json", encoding="utf-8")
+        self.assertIsNone(core.undo_info())
+        undo = core.undo_last()
+        self.assertEqual(undo.restored, 0)
+
+    def test_human_size(self) -> None:
+        self.assertEqual(core.human_size(0), "0 B")
+        self.assertEqual(core.human_size(1023), "1023 B")
+        self.assertEqual(core.human_size(1024), "1.0 KB")
+        self.assertEqual(core.human_size(5 * 1024 * 1024), "5.0 MB")
+
+
+if __name__ == "__main__":
+    unittest.main()
