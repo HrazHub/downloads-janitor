@@ -26,6 +26,7 @@ A tiny offline Windows desktop app (single `.exe`, no installer, no Python neede
 3. **Set aside exact duplicates.** Files with identical content (SHA-256 match, same size) are moved to `_Duplicates\`. The earliest-modified copy is kept and filed normally; copies set aside are never deleted.
 4. **Pick and choose.** Click a checkbox (or double-click a row, or press Space) to exclude anything you want left alone. *Select all* / *Select none* are in the toolbar. Use the **Filter** box (`Ctrl+F`) to narrow a big plan by file name, category, destination or action — multiple words must all match, e.g. `photo duplicate` — and click a column heading to sort by action, file, category, destination or size (click again to reverse, a third time to restore the default order).
 5. **Apply — and undo in one click.** Every applied run is journaled. *Undo last run* moves the files back and removes folders it created if they are empty.
+6. **Read the changelog in the app.** Click **Changelog** in the header (or press `F1`) to open a scrollable window with release notes for every version, offline — the version you're running is marked *installed*. After a self-update installs and restarts, this window opens automatically as *What's new*.
 
 ## Automatic updates
 
@@ -36,6 +37,7 @@ The app keeps itself current using public GitHub Releases — no accounts, token
 - Clicking **Install update** (or the header link, or *Check for updates* at any time) shows the release notes and asks for confirmation.
 - The app downloads the `DownloadsJanitor.exe` asset from the release, verifies its size and **SHA-256 digest** (the digest recorded by GitHub for the asset), then hands off to a small hidden PowerShell helper.
 - The app exits, the helper waits for the running exe to be released, copies the new exe over it (with retries), and relaunches it. Your files and undo history are untouched.
+- On the first launch of a newly installed version, the app notices the version changed (it stores the last-run version in `%APPDATA%\DownloadsJanitor\ui_state.json`) and opens the in-app changelog as **What's new**, showing which version you updated from.
 - Downloads are cached in `%TEMP%\DownloadsJanitor\updates\` (override with `JANITOR_UPDATE_DIR`), so a retry reuses an already verified download. A bad checksum is rejected and discarded.
 - Updates are only installed by the packaged `.exe`; a source checkout shows the banner and notes but won't try to replace itself.
 - Update checks run only when you open the app or click the link — never in the background while it's closed.
@@ -49,7 +51,7 @@ The app keeps itself current using public GitHub Releases — no accounts, token
 - **Refuses dangerous targets** — drive roots and the Windows directory can't be scanned.
 - **Undo is careful** — if you created a new file with the same name as something being restored, that restore is skipped (not overwritten), reported, and kept so you can retry after fixing the conflict.
 
-The undo journal lives at `%APPDATA%\DownloadsJanitor\journal.json` (last 20 runs; override the folder with the `JANITOR_DATA_DIR` environment variable).
+The undo journal lives at `%APPDATA%\DownloadsJanitor\journal.json` (last 20 runs); the last-run version is kept next to it in `ui_state.json`. Both folders can be moved with the `JANITOR_DATA_DIR` environment variable, and deleting `ui_state.json` is harmless (the next launch simply records the version silently).
 
 ## Keyboard shortcuts
 
@@ -60,6 +62,8 @@ The undo journal lives at `%APPDATA%\DownloadsJanitor\journal.json` (last 20 run
 | `Ctrl+A` | Select all rows |
 | `Ctrl+F` | Jump to the filter box |
 | `Esc` in the filter box | Clear the filter |
+| `F1` | Open the changelog |
+| `Esc` in the changelog | Close the changelog window |
 | Double-click a row / click its checkbox | Toggle that row |
 | Click a column heading | Sort ascending → descending → default order |
 
@@ -80,21 +84,22 @@ Output: a single ~10 MB `dist\DownloadsJanitor.exe` (one-file, windowed, with em
 python -m unittest discover -s tests -v
 ```
 
-56 unit tests cover categorization (including month grouping), duplicate grouping, name collisions, apply, partial failures, scan/apply progress, undo, undo conflicts, multi-run undo, corrupt-journal recovery, filter and sort view helpers, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
+82 unit tests cover categorization (including month grouping), duplicate grouping, name collisions, apply, partial failures, scan/apply progress, undo, undo conflicts, multi-run undo, corrupt-journal recovery, filter and sort view helpers, changelog parsing and rendering spans, bundled-changelog/version consistency, last-run version tracking, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
 
 ## Releasing a new version
 
 Releases are automated by GitHub Actions ([`.github/workflows/release.yml`](.github/workflows/release.yml)):
 
 1. Bump `__version__` in `janitor/__init__.py` and the two version numbers in `version_info.txt` (e.g. `1.1.0`).
-2. Add `release-notes/v1.1.0.md` with the highlights (optional — otherwise GitHub generates notes automatically).
-3. Commit, then tag and push:
+2. Add a section for the new version at the top of `CHANGELOG.md` (the in-app changelog is built from this file, and a unit test fails if its newest entry doesn't match `__version__`).
+3. Add `release-notes/v1.1.0.md` with the highlights (also required by a unit test; this text becomes the GitHub release body and the update prompt's notes).
+4. Commit, then tag and push:
    ```powershell
    git tag v1.1.0
    git push origin v1.1.0
    ```
-4. The workflow runs the tests on Windows, builds `DownloadsJanitor.exe`, writes `SHA256SUMS.txt`, and publishes the GitHub Release with both files attached.
-5. Running copies of the app discover the new release on their next launch (or via *Check for updates*) and offer to install it.
+5. The workflow runs the tests on Windows, builds `DownloadsJanitor.exe` (with `CHANGELOG.md` bundled in), writes `SHA256SUMS.txt`, and publishes the GitHub Release with both files attached.
+6. Running copies of the app discover the new release on their next launch (or via *Check for updates*) and offer to install it; after the restart, they open *What's new* automatically.
 
 Every push to `main` and every pull request runs tests and a build via [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and uploads the exe as a build artifact.
 
@@ -102,8 +107,11 @@ Every push to `main` and every pull request runs tests and a build via [`.github
 
 ```
 main.py                         entry point for the exe
+CHANGELOG.md                    release history bundled into the app's changelog window
 janitor/__init__.py             version, app name, GitHub repo slug
 janitor/core.py                 scanning, planning, apply/undo, journal (UI-independent)
+janitor/changelog.py            changelog loading, parsing and inline-markup helpers
+janitor/prefs.py                UI state: remembers the last-run version for What's new
 janitor/updater.py              GitHub release check, verified download, Windows swap helper
 janitor/gui.py                  Tkinter interface (thread-safe worker results via a queue)
 assets/make_icon.py             zero-dependency icon renderer (SDF + supersampling)
@@ -112,6 +120,8 @@ assets/icon_preview.png         preview of the icon
 tests/test_core.py              core unit tests
 tests/test_updater.py           updater unit tests (incl. live install-helper test on Windows)
 tests/test_gui_view.py          filter/sort/row-rendering view helper tests
+tests/test_changelog.py         changelog parsing, markup spans, version consistency
+tests/test_prefs.py             last-run version tracking tests
 build.ps1                       one-command PyInstaller build
 version_info.txt                Windows file properties for the exe
 release-notes/                  release notes embedded into each GitHub release
@@ -127,6 +137,7 @@ dist/DownloadsJanitor.exe       locally built app (not committed)
 - **Applying** re-validates every move at the moment it happens (source still exists, destination still inside the folder, destination free) and records successful moves as paths relative to the folder. One bad file doesn't stop the rest; failures are listed per file.
 - **Undoing** pops the last run and walks the moves in reverse, cleaning up now-empty folders as it goes.
 - **Updating** reads `/releases/latest`, ignores drafts/prereleases and releases without a `DownloadsJanitor.exe` asset, compares dotted versions, downloads to a temp folder, verifies size + SHA-256, then spawns a hidden PowerShell helper that waits for the app's PID to exit, copies the new exe over the old one with retries, and restarts it.
+- **Changelog** is plain `CHANGELOG.md` (Keep a Changelog style) bundled into the exe by PyInstaller. The app parses it into releases with `janitor/changelog.py` and renders it into a Tk `Text` widget with simple inline styling (bold, italic, code, links). `janitor/prefs.py` compares the running version with the last one stored in `ui_state.json`; if they differ, the changelog opens as *What's new* on launch.
 
 ## Notes
 

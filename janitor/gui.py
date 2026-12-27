@@ -9,10 +9,11 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-from . import APP_NAME, __version__, core, updater
+from . import APP_NAME, __version__, changelog, core, prefs, updater
 
 # --------------------------------------------------------------------------
 # Look & feel
@@ -223,11 +224,17 @@ class JanitorApp:
         self._scan_empty_text = DEFAULT_EMPTY_TEXT
         self._scan_serial = 0
 
+        # Changelog window (one at a time) and link tags inside it
+        self._changelog_win: tk.Toplevel | None = None
+        self._changelog_text: tk.Text | None = None
+        self._link_serial = 0
+
         self._setup_window()
         self._build_ui()
         self._refresh_undo()
         self._sync_buttons()
         self.root.after(50, self._drain_events)
+        self.root.after(250, self._maybe_show_whats_new)
         self.root.after(1200, lambda: self.check_updates(silent=True))
 
     # ---- window ---------------------------------------------------------
@@ -305,12 +312,19 @@ class JanitorApp:
         tk.Label(side, text="100% offline", font=(FONT, 9, "bold"), bg="#E7F6EE", fg="#047857", padx=10, pady=4).pack(
             anchor="e"
         )
-        self.update_link = tk.Label(side, text="", font=(FONT, 9), bg=BG, fg=MUTED, cursor="hand2")
-        self.update_link.pack(anchor="e", pady=(7, 0))
+        links = tk.Frame(side, bg=BG)
+        links.pack(anchor="e", pady=(7, 0))
+        self.update_link = tk.Label(links, text="", font=(FONT, 9), bg=BG, fg=MUTED, cursor="hand2")
+        self.update_link.pack(side="right")
         self.update_link.bind("<Button-1>", lambda _e: self.on_update_link())
         self.update_link.bind("<Enter>", lambda _e: self.update_link.config(fg=ACCENT_HOVER))
         self.update_link.bind("<Leave>", lambda _e: self._style_update_link())
         self._style_update_link()
+        self.changelog_link = tk.Label(links, text="Changelog", font=(FONT, 9), bg=BG, fg=MUTED, cursor="hand2")
+        self.changelog_link.pack(side="right", padx=(0, 12))
+        self.changelog_link.bind("<Button-1>", lambda _e: self.show_changelog())
+        self.changelog_link.bind("<Enter>", lambda _e: self.changelog_link.config(fg=ACCENT_HOVER))
+        self.changelog_link.bind("<Leave>", lambda _e: self.changelog_link.config(fg=MUTED))
 
         # Controls card ----------------------------------------------------
         self.controls_card = controls = tk.Frame(root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -483,6 +497,7 @@ class JanitorApp:
         self.undo_btn.pack(side="right", padx=(0, 8))
 
         root.bind("<F5>", lambda _e: self.start_scan())
+        root.bind("<F1>", self._on_f1)
         root.bind("<Control-f>", lambda _e: self.focus_filter())
         root.bind("<Control-F>", lambda _e: self.focus_filter())
 
@@ -1066,6 +1081,179 @@ class JanitorApp:
         if self.scan_result is not None:
             self.summary_var.set(self._describe_scan(self.scan_result))
         messagebox.showerror(title, message, parent=self.root)
+
+    # ---- changelog ---------------------------------------------------------
+
+    def _on_f1(self, _event=None) -> str:
+        self.show_changelog()
+        return "break"
+
+    def _maybe_show_whats_new(self) -> None:
+        """Open the changelog on the first launch after the app was updated."""
+        try:
+            previous = prefs.take_upgrade(__version__)
+        except Exception:  # noqa: BLE001 - never block startup over UI state
+            previous = None
+        if previous:
+            self.show_changelog(upgraded_from=previous)
+
+    def show_changelog(self, upgraded_from: str | None = None) -> tk.Toplevel | None:
+        """Open (or focus) the scrollable in-app changelog window."""
+        win = self._changelog_win
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    return win
+            except tk.TclError:
+                pass
+            self._changelog_win = None
+
+        if upgraded_from:
+            heading = "What's new"
+            subtitle = f"Updated from v{upgraded_from} to v{__version__} \u2014 everything that changed, newest first."
+            win_title = "What's new \u2014 Downloads Janitor"
+        else:
+            heading = "Changelog"
+            subtitle = f"Downloads Janitor v{__version__} \u2014 release history, newest first."
+            win_title = "Changelog \u2014 Downloads Janitor"
+
+        top = tk.Toplevel(self.root)
+        top.withdraw()
+        top.title(win_title)
+        top.configure(bg=BG)
+        top.minsize(560, 420)
+        try:
+            top.transient(self.root)
+        except tk.TclError:
+            pass
+
+        header = tk.Frame(top, bg=BG)
+        header.pack(fill="x", padx=22, pady=(18, 10))
+        tk.Label(header, text=heading, font=(FONT, 17, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
+        tk.Label(header, text=subtitle, font=(FONT, 10), bg=BG, fg=MUTED).pack(anchor="w", pady=(2, 0))
+
+        card = tk.Frame(top, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        card.pack(fill="both", expand=True, padx=22, pady=(0, 12))
+        card.rowconfigure(0, weight=1)
+        card.columnconfigure(0, weight=1)
+
+        text = tk.Text(
+            card,
+            wrap="word",
+            bg=CARD,
+            fg=TEXT,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            padx=20,
+            pady=14,
+            font=(FONT, 10),
+            cursor="arrow",
+            selectbackground=ROW_SELECT,
+            selectforeground=TEXT,
+            insertwidth=0,
+            undo=False,
+        )
+        scroll = ttk.Scrollbar(card, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scroll.set)
+        text.grid(row=0, column=0, sticky="nsew")
+        scroll.grid(row=0, column=1, sticky="ns", padx=(0, 4), pady=4)
+        self._fill_changelog(text)
+
+        footer = tk.Frame(top, bg=BG)
+        footer.pack(fill="x", padx=22, pady=(0, 16))
+        tk.Label(footer, text=f"You're running v{__version__}", font=(FONT, 9), bg=BG, fg=MUTED).pack(side="left")
+        close_btn = make_button(footer, "Close", top.destroy, "secondary")
+        close_btn.pack(side="right")
+
+        top.protocol("WM_DELETE_WINDOW", top.destroy)
+        top.bind("<Escape>", lambda _e: top.destroy())
+        top.bind("<Destroy>", self._on_changelog_destroy)
+
+        # Center the window over the main window.
+        self.root.update_idletasks()
+        rx, ry = self.root.winfo_rootx(), self.root.winfo_rooty()
+        rw, rh = self.root.winfo_width(), self.root.winfo_height()
+        width = max(620, min(820, rw - 160))
+        height = max(460, min(700, rh - 40))
+        x = rx + max(0, (rw - width) // 2)
+        y = ry + max(0, (rh - height) // 2)
+        top.geometry(f"{width}x{height}+{x}+{y}")
+        top.deiconify()
+        top.lift()
+        close_btn.focus_set()
+        self._changelog_win = top
+        self._changelog_text = text
+        return top
+
+    def _on_changelog_destroy(self, event) -> None:
+        if event.widget is self._changelog_win:
+            self._changelog_win = None
+            self._changelog_text = None
+
+    @staticmethod
+    def _configure_changelog_tags(text: tk.Text) -> None:
+        text.tag_configure("body", font=(FONT, 10), foreground=TEXT, spacing1=1, spacing3=3)
+        text.tag_configure("intro", font=(FONT, 10), foreground=MUTED, spacing1=1, spacing3=8)
+        text.tag_configure("version", font=(FONT, 14, "bold"), foreground=TEXT, spacing1=16, spacing3=5)
+        text.tag_configure("version_current", font=(FONT, 14, "bold"), foreground=ACCENT, spacing1=16, spacing3=5)
+        text.tag_configure("section", font=(FONT, 10, "bold"), foreground="#1E40AF", spacing1=10, spacing3=2)
+        text.tag_configure("bullet", font=(FONT, 10), foreground=TEXT, lmargin1=8, lmargin2=26, spacing1=2, spacing3=2)
+        text.tag_configure("bullet_marker", foreground=MUTED)
+        text.tag_configure("bold", font=(FONT, 10, "bold"))
+        text.tag_configure("bold_code", font=("Consolas", 9, "bold"), background="#EEF2F7", foreground="#0F172A")
+        text.tag_configure("italic", font=(FONT, 10, "italic"))
+        text.tag_configure("code", font=("Consolas", 9), background="#EEF2F7", foreground="#0F172A")
+        text.tag_configure("link", foreground=ACCENT, underline=True)
+
+    def _insert_changelog_spans(self, text: tk.Text, line: str, base: tuple[str, ...]) -> None:
+        for style, content, url in changelog.inline_spans(line):
+            if style == "plain":
+                tags = base
+            elif style == "link":
+                self._link_serial += 1
+                link_tag = f"link{self._link_serial}"
+                text.tag_configure(link_tag, foreground=ACCENT, underline=True)
+                text.tag_bind(link_tag, "<Button-1>", lambda _e, target=url: webbrowser.open(target))
+                tags = (*base, "link", link_tag)
+            else:
+                tags = (*base, style)
+            text.insert("end", content, tags)
+        text.insert("end", "\n", base)
+
+    def _fill_changelog(self, text: tk.Text) -> None:
+        self._configure_changelog_tags(text)
+        text.configure(state="normal")
+        text.delete("1.0", "end")
+        raw = changelog.load_changelog()
+        if not raw.strip():
+            text.insert("end", "The changelog couldn't be loaded from this build.\n", ("intro",))
+            text.insert("end", "\n")
+            self._insert_changelog_spans(
+                text,
+                "Release notes are on the [GitHub releases page](https://github.com/HrazHub/downloads-janitor/releases).",
+                ("body",),
+            )
+        else:
+            for kind, content in changelog.classify_lines(raw, __version__):
+                if kind == "blank":
+                    text.insert("end", "\n", ("body",))
+                elif kind in ("version", "version_current"):
+                    text.insert("end", content + "\n", (kind,))
+                elif kind == "section":
+                    text.insert("end", content + "\n", ("section",))
+                elif kind == "bullet":
+                    text.insert("end", "\u2022  ", ("bullet", "bullet_marker"))
+                    self._insert_changelog_spans(text, content, ("bullet",))
+                elif kind == "intro":
+                    self._insert_changelog_spans(text, content, ("intro",))
+                else:
+                    self._insert_changelog_spans(text, content, ("body",))
+        text.configure(state="disabled")
+        text.yview_moveto(0.0)
 
     # ---- updates -----------------------------------------------------------
 

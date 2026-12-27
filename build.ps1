@@ -21,6 +21,7 @@ python -m PyInstaller `
     --name "DownloadsJanitor" `
     --icon $iconPath `
     --add-data "$iconPath;assets" `
+    --add-data "$root\CHANGELOG.md;." `
     --version-file (Join-Path $root "version_info.txt") `
     --specpath (Join-Path $root "build") --workpath (Join-Path $root "build\work") --distpath (Join-Path $root "dist") `
     --exclude-module "unittest" `
