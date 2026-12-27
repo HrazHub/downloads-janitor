@@ -30,6 +30,14 @@ python -m PyInstaller `
     main.py
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed" }
 
+# One-file PyInstaller passes its temp-extraction paths to the app through
+# _PYI_* environment variables, which leak into the update helper and would
+# break the relaunch of a new build. Rename the private prefix so builds from
+# v1.0.3 on ignore stale variables from older versions. Idempotence is not
+# wanted: if nothing was patched, fail the build instead of shipping silently.
+python (Join-Path $root "tools\patch_bootloader.py") "dist\DownloadsJanitor.exe"
+if ($LASTEXITCODE -ne 0) { throw "Bootloader environment patch failed" }
+
 Remove-Item -Recurse -Force "build" -ErrorAction SilentlyContinue
 
 $exe = Get-Item "dist\DownloadsJanitor.exe"

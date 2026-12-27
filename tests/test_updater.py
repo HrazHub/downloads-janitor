@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest import mock
 
 from janitor import updater
 from janitor.updater import UpdateError
@@ -271,6 +272,59 @@ class InstallTests(unittest.TestCase):
         updater.cleanup_stale_files(target)
         self.assertFalse(backup.exists())
         self.assertTrue(target.exists())
+
+    def test_clean_bootstrap_env_strips_pyinstaller_variables_case_insensitively(self) -> None:
+        env = {
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI1",
+            "_PYI_ARCHIVE_FILE": r"C:\app.exe",
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_pyi_splash_ipc": "123",
+            "_DJN_APPLICATION_HOME_DIR": r"C:\Temp\_MEI2",
+            "_MEIPASS2": r"C:\Temp\_MEI3",
+            "_MEIPASS": r"C:\Temp\_MEI4",
+            "JANITOR_DATA_DIR": r"C:\data",
+            "PATH": r"C:\Windows",
+        }
+        cleaned = updater.clean_bootstrap_env(env)
+        self.assertEqual(cleaned, {"JANITOR_DATA_DIR": r"C:\data", "PATH": r"C:\Windows"})
+        self.assertEqual(env["_PYI_PARENT_PROCESS_LEVEL"], "1", "input must not be mutated")
+
+    def test_apply_script_removes_bootstrap_variables_before_launching(self) -> None:
+        script = updater._APPLY_SCRIPT
+        self.assertIn("_PYI_|_DJN_|_MEIPASS", script)
+        self.assertIn("Remove-Item", script)
+        self.assertLess(script.index("Remove-Item"), script.index("Start-Process -FilePath $Target"))
+
+    def test_helper_process_gets_sanitized_environment(self) -> None:
+        source = self.tmp / "downloaded.exe"
+        source.write_bytes(b"NEW")
+        target = self.tmp / "app" / "DownloadsJanitor.exe"
+        target.parent.mkdir()
+        target.write_bytes(b"OLD")
+        workdir = self.tmp / "work"
+        captured: dict = {}
+
+        def fake_popen(args, **kwargs):
+            captured["args"] = args
+            captured["env"] = kwargs.get("env")
+            return mock.MagicMock()
+
+        polluted = {
+            "_PYI_APPLICATION_HOME_DIR": r"C:\Temp\_MEI33442",
+            "_PYI_ARCHIVE_FILE": str(target),
+            "_PYI_PARENT_PROCESS_LEVEL": "1",
+            "_MEIPASS2": r"C:\Temp\_MEI33442",
+            "JANITOR_DATA_DIR": r"C:\data",
+        }
+        with mock.patch.dict(os.environ, polluted, clear=False):
+            with mock.patch.object(updater.subprocess, "Popen", side_effect=fake_popen):
+                updater.install_update(source, target, pid=999_999, launch=False, workdir=workdir)
+        env = captured["env"]
+        self.assertIsNotNone(env)
+        self.assertEqual(env.get("JANITOR_DATA_DIR"), r"C:\data")
+        for name in polluted:
+            if name.startswith(("_PYI_", "_MEIPASS")):
+                self.assertNotIn(name, env)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,13 @@
 
 All notable changes to Downloads Janitor are documented here, newest first. This file is bundled into the app: open **Changelog** in the header (or press `F1`) to read it any time. Release pages: [GitHub Releases](https://github.com/HrazHub/downloads-janitor/releases).
 
+## [1.0.3] - 2026-12-28
+
+### Fixed
+
+- **Relaunch error after auto-update** — the update installed and the new exe started, but Windows could show *"Failed to load Python DLL '…\\_MEI…\\python312.dll'. LoadLibrary: The specified module could not be found."* PyInstaller's one-file bootstrap passes its temporary extraction folder to the app through environment variables; the update helper inherited them and handed them to the new exe, which then skipped extraction and looked in a folder that had just been deleted. The helper now strips those variables before relaunching, and builds from v1.0.3 use a private prefix so stale variables from older versions are ignored too. Updating from v1.0.0–v1.0.2 now reopens cleanly straight into *What's new*.
+- **Build check** — `build.ps1` applies the environment-prefix rename to every new exe and fails the build if it cannot, with unit tests covering the patch.
+
 ## [1.0.2] - 2026-12-28
 
 ### Added

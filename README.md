@@ -38,6 +38,7 @@ The app keeps itself current using public GitHub Releases — no accounts, token
 - The app downloads the `DownloadsJanitor.exe` asset from the release, verifies its size and **SHA-256 digest** (the digest recorded by GitHub for the asset), then hands off to a small hidden PowerShell helper.
 - The app exits, the helper waits for the running exe to be released, copies the new exe over it (with retries), and relaunches it. Your files and undo history are untouched.
 - On the first launch of a newly installed version, the app notices the version changed (it stores the last-run version in `%APPDATA%\DownloadsJanitor\ui_state.json`) and opens the in-app changelog as **What's new**, showing which version you updated from.
+- Before starting that relaunch, the helper removes PyInstaller's one-file bootstrap variables (`_PYI_*`, `_MEIPASS*`), and builds from v1.0.3 use a private `_DJN_*` prefix instead — so the new exe always unpacks its own files rather than inheriting a stale `_MEI…` temp path from the old process.
 - Downloads are cached in `%TEMP%\DownloadsJanitor\updates\` (override with `JANITOR_UPDATE_DIR`), so a retry reuses an already verified download. A bad checksum is rejected and discarded.
 - Updates are only installed by the packaged `.exe`; a source checkout shows the banner and notes but won't try to replace itself.
 - Update checks run only when you open the app or click the link — never in the background while it's closed.
@@ -84,7 +85,7 @@ Output: a single ~10 MB `dist\DownloadsJanitor.exe` (one-file, windowed, with em
 python -m unittest discover -s tests -v
 ```
 
-82 unit tests cover categorization (including month grouping), duplicate grouping, name collisions, apply, partial failures, scan/apply progress, undo, undo conflicts, multi-run undo, corrupt-journal recovery, filter and sort view helpers, changelog parsing and rendering spans, bundled-changelog/version consistency, last-run version tracking, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
+91 unit tests cover categorization (including month grouping), duplicate grouping, name collisions, apply, partial failures, scan/apply progress, undo, undo conflicts, multi-run undo, corrupt-journal recovery, filter and sort view helpers, changelog parsing and rendering spans, bundled-changelog/version consistency, last-run version tracking, version comparison, release parsing, download verification (checksum/size/interruption/caching), helper environment sanitization, the Windows install helper, and the build-time bootloader env-prefix patch.
 
 ## Releasing a new version
 
@@ -122,6 +123,8 @@ tests/test_updater.py           updater unit tests (incl. live install-helper te
 tests/test_gui_view.py          filter/sort/row-rendering view helper tests
 tests/test_changelog.py         changelog parsing, markup spans, version consistency
 tests/test_prefs.py             last-run version tracking tests
+tests/test_bootloader_patch.py  build-time bootloader env-prefix patch tests
+tools/patch_bootloader.py       build step: renames PyInstaller's bootstrap env prefix in the exe
 build.ps1                       one-command PyInstaller build
 version_info.txt                Windows file properties for the exe
 release-notes/                  release notes embedded into each GitHub release
@@ -136,7 +139,7 @@ dist/DownloadsJanitor.exe       locally built app (not committed)
 - **Rendering** inserts table rows in chunks of 200 and filters after a short typing pause, so even a plan with thousands of files keeps the window responsive. Scanning reports duplicate-hash progress, and applying reports moves as they complete.
 - **Applying** re-validates every move at the moment it happens (source still exists, destination still inside the folder, destination free) and records successful moves as paths relative to the folder. One bad file doesn't stop the rest; failures are listed per file.
 - **Undoing** pops the last run and walks the moves in reverse, cleaning up now-empty folders as it goes.
-- **Updating** reads `/releases/latest`, ignores drafts/prereleases and releases without a `DownloadsJanitor.exe` asset, compares dotted versions, downloads to a temp folder, verifies size + SHA-256, then spawns a hidden PowerShell helper that waits for the app's PID to exit, copies the new exe over the old one with retries, and restarts it.
+- **Updating** reads `/releases/latest`, ignores drafts/prereleases and releases without a `DownloadsJanitor.exe` asset, compares dotted versions, downloads to a temp folder, verifies size + SHA-256, then spawns a hidden PowerShell helper with PyInstaller's bootstrap environment variables stripped. The helper waits for the app's PID to exit, copies the new exe over the old one with retries, and restarts it. `build.ps1` also renames the PyInstaller bootloader's `_PYI_*` variables to `_DJN_*` in the built exe via `tools/patch_bootloader.py`, so a build launched with stale variables from an older version ignores them and extracts fresh. (Without both fixes the relaunched app can fail with "Failed to load Python DLL … python312.dll".)
 - **Changelog** is plain `CHANGELOG.md` (Keep a Changelog style) bundled into the exe by PyInstaller. The app parses it into releases with `janitor/changelog.py` and renders it into a Tk `Text` widget with simple inline styling (bold, italic, code, links). `janitor/prefs.py` compares the running version with the last one stored in `ui_state.json`; if they differ, the changelog opens as *What's new* on launch.
 
 ## Notes

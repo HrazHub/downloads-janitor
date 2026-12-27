@@ -24,7 +24,7 @@ import urllib.request
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Mapping
 
 from . import APP_NAME, GITHUB_REPO, UPDATE_ASSET_NAME, __version__
 
@@ -34,6 +34,18 @@ DOWNLOAD_CHUNK = 64 * 1024
 DEFAULT_TIMEOUT = 15
 # Keeps references to launched helper processes so they aren't garbage-collected mid-spawn.
 _HELPER_PROCESSES: list[subprocess.Popen] = []
+
+# PyInstaller one-file bootstrap variables (plus our renamed prefix, see
+# tools/patch_bootloader.py). They must never reach an update helper or the
+# relaunched app: a new exe that inherits a stale application-home directory
+# skips extraction and fails with "Failed to load Python DLL ...".
+BOOTSTRAP_ENV_PREFIXES = ("_PYI_", "_DJN_", "_MEIPASS")
+
+
+def clean_bootstrap_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return a copy of ``env`` (default: ``os.environ``) without bootstrap variables."""
+    source = os.environ if env is None else env
+    return {name: value for name, value in source.items() if not name.upper().startswith(BOOTSTRAP_ENV_PREFIXES)}
 
 
 class UpdateError(Exception):
@@ -338,6 +350,12 @@ _APPLY_SCRIPT = r"""param(
     [switch]$NoLaunch
 )
 $ErrorActionPreference = 'SilentlyContinue'
+# Do not pass the old app's PyInstaller bootstrap environment to the relaunched exe.
+foreach ($item in @(Get-ChildItem Env:)) {
+    if ($item.Name -match '^(_PYI_|_DJN_|_MEIPASS)') {
+        Remove-Item -LiteralPath ("Env:" + $item.Name) -ErrorAction SilentlyContinue
+    }
+}
 function Write-Log([string]$Message) {
     try { Add-Content -LiteralPath $Log -Value ("{0} {1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message) -Encoding UTF8 } catch { }
 }
@@ -438,6 +456,7 @@ def install_update(
         helper = subprocess.Popen(
             args,
             creationflags=flags,
+            env=clean_bootstrap_env(),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
