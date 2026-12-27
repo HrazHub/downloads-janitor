@@ -60,6 +60,68 @@ WIDTHS = {"include": 64, "action": 90, "name": 250, "category": 104, "destinatio
 STRETCH = {"include": False, "action": False, "name": True, "category": False, "destination": True, "size": False}
 ANCHORS = {"include": "center", "action": "w", "name": "w", "category": "w", "destination": "w", "size": "e"}
 
+DEFAULT_EMPTY_TEXT = "Choose a folder and click Scan to preview what would move."
+RENDER_CHUNK = 200  # rows inserted per UI tick; keeps big folders responsive
+SORTABLE_COLUMNS = ("action", "name", "category", "destination", "size")
+SORT_ARROWS = {False: " \u25b2", True: " \u25bc"}  # ▲ ascending, ▼ descending
+
+_SORT_KEYS = {
+    "action": lambda row: row["action"],
+    "name": lambda row: row["name"].lower(),
+    "category": lambda row: (row["category"].lower(), row["name"].lower()),
+    "destination": lambda row: row["dest"].lower(),
+    "size": lambda row: row["size"],
+}
+
+
+# --------------------------------------------------------------------------
+# Pure view helpers (unit-testable without Tk)
+# --------------------------------------------------------------------------
+
+
+def view_rows(
+    rows: list[dict],
+    filter_text: str = "",
+    sort_column: str | None = None,
+    sort_reverse: bool = False,
+) -> list[dict]:
+    """Return the rows to display: filtered, then sorted.
+
+    `filter_text` is split on whitespace; every token must appear somewhere in
+    the row's searchable text (file name, category, destination, action),
+    case-insensitively. Sorting is stable, so ties keep the plan's order
+    (category, then file name).
+    """
+    tokens = [token for token in (filter_text or "").lower().split() if token]
+    selected = [row for row in rows if all(token in row["haystack"] for token in tokens)] if tokens else list(rows)
+    key = _SORT_KEYS.get(sort_column or "")
+    if key is not None:
+        selected.sort(key=key, reverse=sort_reverse)
+    return selected
+
+
+def row_values(row: dict) -> tuple[str, ...]:
+    """The six cell strings for one row, ready for Treeview.insert/set."""
+    return (
+        CHECK_ON if row["include"] else CHECK_OFF,
+        row["action"],
+        row["name"],
+        row["category"],
+        row["dest"],
+        row["size_text"],
+    )
+
+
+def row_tags(row: dict) -> tuple[str, ...]:
+    if not row["include"]:
+        return ("excluded",)
+    return ("duplicate",) if row["action"] == "Duplicate" else ("organize",)
+
+
+# --------------------------------------------------------------------------
+# Small widget helpers
+# --------------------------------------------------------------------------
+
 
 def resource_path(relative: str) -> Path:
     """Find a bundled asset both in development and inside a PyInstaller exe."""
@@ -138,12 +200,28 @@ class JanitorApp:
         self.root = root
         self.busy = False
         self.rows: list[dict] = []
+        self._row_by_iid: dict[str, dict] = {}
+        self._displayed: set[str] = set()
+        self._view: list[dict] = []
         self.folder: Path | None = None
+        self.scan_result: core.ScanResult | None = None
         self._undo_count = 0
         self._events: "queue.Queue[tuple]" = queue.Queue()
         self.update_info: updater.UpdateInfo | None = None
         self.updating = False
         self._link_text: str | None = None
+
+        # View state (filter / sort / chunked rendering)
+        self.rendering = False
+        self._render_job: str | None = None
+        self._render_generation = 0
+        self.filter_text = ""
+        self._filter_job: str | None = None
+        self._suspend_filter = False
+        self.sort_column: str | None = None
+        self.sort_reverse = False
+        self._scan_empty_text = DEFAULT_EMPTY_TEXT
+        self._scan_serial = 0
 
         self._setup_window()
         self._build_ui()
@@ -217,7 +295,7 @@ class JanitorApp:
         tk.Label(titles, text="Downloads Janitor", font=(FONT, 19, "bold"), bg=BG, fg=TEXT).pack(anchor="w")
         tk.Label(
             titles,
-            text="Sort a folder by file type, set aside exact duplicates, and undo the whole run in one click.",
+            text="Sort a folder by type or month, set aside exact duplicates, and undo the whole run in one click.",
             font=(FONT, 10),
             bg=BG,
             fg=MUTED,
@@ -263,18 +341,38 @@ class JanitorApp:
         self.scan_btn = make_button(inner, "Scan folder", self.start_scan, "primary")
         self.scan_btn.grid(row=0, column=3, padx=(8, 0))
 
+        bottom = tk.Frame(inner, bg=CARD)
+        bottom.grid(row=1, column=0, columnspan=4, sticky="ew", pady=(8, 0))
+        self.month_var = tk.BooleanVar(value=False)
+        self.month_check = tk.Checkbutton(
+            bottom,
+            text="Group by month",
+            variable=self.month_var,
+            command=self._on_group_toggle,
+            font=(FONT, 9),
+            bg=CARD,
+            fg=MUTED,
+            activebackground=CARD,
+            activeforeground=TEXT,
+            selectcolor=CARD,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            takefocus=1,
+        )
+        self.month_check.pack(side="right")
         self.summary_var = tk.StringVar(
             value="Pick a folder and hit Scan. Nothing moves until you click Apply."
         )
         tk.Label(
-            inner,
+            bottom,
             textvariable=self.summary_var,
             font=(FONT, 9),
             bg=CARD,
             fg=MUTED,
             anchor="w",
             justify="left",
-        ).grid(row=1, column=0, columnspan=4, sticky="w", pady=(10, 0))
+        ).pack(side="left", fill="x", expand=True)
 
         # Update banner (stays hidden until a newer release is found) --------
         self.update_bar = tk.Frame(root, bg="#EEF4FF", highlightbackground="#BFDBFE", highlightthickness=1)
@@ -305,6 +403,32 @@ class JanitorApp:
         self.all_btn = make_button(toolbar, "Select all", self.select_all, "ghost", small=True)
         self.all_btn.pack(side="right", padx=(0, 4))
 
+        self.filter_box = tk.Frame(toolbar, bg=SOFT, highlightbackground=BORDER, highlightthickness=1)
+        self.filter_box.pack(side="right", padx=(0, 12))
+        tk.Label(self.filter_box, text="Filter", font=(FONT, 9, "bold"), bg=SOFT, fg=MUTED, padx=6).pack(side="left")
+        self.filter_var = tk.StringVar()
+        self.filter_entry = tk.Entry(
+            self.filter_box,
+            textvariable=self.filter_var,
+            font=(FONT, 9),
+            bg=SOFT,
+            fg=TEXT,
+            relief="flat",
+            width=18,
+            highlightthickness=0,
+            insertbackground=TEXT,
+        )
+        self.filter_entry.pack(side="left", ipady=4)
+        self.filter_clear = tk.Label(
+            self.filter_box, text="\u2715", font=(FONT, 9, "bold"), bg=SOFT, fg=MUTED, cursor="hand2", padx=6
+        )
+        self.filter_clear.bind("<Button-1>", lambda _e: self.clear_filter())
+        self.filter_clear.bind("<Enter>", lambda _e: self.filter_clear.config(fg=TEXT))
+        self.filter_clear.bind("<Leave>", lambda _e: self.filter_clear.config(fg=MUTED))
+        self.filter_var.trace_add("write", lambda *_: self._on_filter_changed())
+        self.filter_entry.bind("<Return>", lambda _e: self._apply_filter_now())
+        self.filter_entry.bind("<Escape>", lambda _e: self.clear_filter())
+
         body = tk.Frame(card, bg=CARD)
         body.grid(row=1, column=0, columnspan=2, sticky="nsew")
         body.rowconfigure(0, weight=1)
@@ -312,7 +436,15 @@ class JanitorApp:
 
         self.tree = ttk.Treeview(body, columns=COLUMNS, show="headings", style="Janitor.Treeview", selectmode="extended")
         for column in COLUMNS:
-            self.tree.heading(column, text=HEADINGS[column], anchor=ANCHORS[column])
+            if column in SORTABLE_COLUMNS:
+                self.tree.heading(
+                    column,
+                    text=HEADINGS[column],
+                    anchor=ANCHORS[column],
+                    command=lambda c=column: self._on_heading_click(c),
+                )
+            else:
+                self.tree.heading(column, text=HEADINGS[column], anchor=ANCHORS[column])
             self.tree.column(
                 column,
                 width=WIDTHS[column],
@@ -335,7 +467,7 @@ class JanitorApp:
         self.tree.bind("<Control-a>", self._on_ctrl_a)
 
         self.empty_label = tk.Label(body, text="", font=(FONT, 10), bg=CARD, fg=MUTED, justify="center")
-        self._show_empty("Choose a folder and click Scan to preview what would move.")
+        self._show_empty(DEFAULT_EMPTY_TEXT)
 
         # Footer -------------------------------------------------------------
         footer = tk.Frame(root, bg=BG)
@@ -351,6 +483,8 @@ class JanitorApp:
         self.undo_btn.pack(side="right", padx=(0, 8))
 
         root.bind("<F5>", lambda _e: self.start_scan())
+        root.bind("<Control-f>", lambda _e: self.focus_filter())
+        root.bind("<Control-F>", lambda _e: self.focus_filter())
 
     # ---- small UI helpers ------------------------------------------------
 
@@ -398,11 +532,11 @@ class JanitorApp:
         self._sync_buttons()
 
     def _sync_buttons(self) -> None:
-        idle = not self.busy
+        idle = not self.busy and not self.rendering
         selected = sum(1 for row in self.rows if row["include"])
-        set_button_enabled(self.scan_btn, idle)
-        set_button_enabled(self.browse_btn, idle)
-        set_button_enabled(self.open_btn, idle)
+        set_button_enabled(self.scan_btn, not self.busy)
+        set_button_enabled(self.browse_btn, not self.busy)
+        set_button_enabled(self.open_btn, not self.busy)
         set_button_enabled(self.all_btn, idle and bool(self.rows))
         set_button_enabled(self.none_btn, idle and bool(self.rows))
         if selected:
@@ -411,7 +545,18 @@ class JanitorApp:
             set_button_enabled(self.apply_btn, False, "Apply moves")
         undo_text = f"Undo last run ({self._undo_count})" if self._undo_count else "Undo last run"
         set_button_enabled(self.undo_btn, idle and self._undo_count > 0, undo_text)
-        self.sel_label.config(text=f"{selected} of {len(self.rows)} selected" if self.rows else "")
+        self.month_check.config(state="normal" if idle else "disabled")
+        self.filter_entry.config(state="normal" if not self.busy else "disabled")
+        self._update_sel_label(selected)
+
+    def _update_sel_label(self, selected: int) -> None:
+        if not self.rows:
+            text = ""
+        elif self.filter_text:
+            text = f"Showing {len(self._view):,} of {len(self.rows):,}  \u00b7  {selected:,} selected"
+        else:
+            text = f"{selected:,} of {len(self.rows):,} selected"
+        self.sel_label.config(text=text)
 
     def _refresh_undo(self) -> None:
         info = core.undo_info()
@@ -427,49 +572,187 @@ class JanitorApp:
             self.undo_label.config(text="No undo history yet \u2014 applied runs show up here.")
         self._sync_buttons()
 
+    # ---- filter / sort -----------------------------------------------------
+
+    def focus_filter(self) -> str:
+        if not self.busy:
+            self.filter_entry.focus_set()
+            self.filter_entry.select_range(0, "end")
+            self.filter_entry.icursor("end")
+        return "break"
+
+    def clear_filter(self) -> str:
+        if self._filter_job is not None:
+            try:
+                self.root.after_cancel(self._filter_job)
+            except Exception:
+                pass
+            self._filter_job = None
+        if self.filter_var.get():
+            self._suspend_filter = True
+            self.filter_var.set("")
+            self._suspend_filter = False
+        self._apply_filter_now()
+        return "break"
+
+    def _on_filter_changed(self) -> None:
+        if self._suspend_filter:
+            return
+        if self._filter_job is not None:
+            try:
+                self.root.after_cancel(self._filter_job)
+            except Exception:
+                pass
+        # Debounce so typing in a large plan doesn't re-filter on every key press.
+        self._filter_job = self.root.after(140, self._apply_filter_now)
+
+    def _apply_filter_now(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.root.after_cancel(self._filter_job)
+            except Exception:
+                pass
+            self._filter_job = None
+        raw = self.filter_var.get()
+        if raw.strip():
+            if not self.filter_clear.winfo_ismapped():
+                self.filter_clear.pack(side="left")
+        else:
+            self.filter_clear.pack_forget()
+        if self.busy:
+            return
+        self.filter_text = raw.strip().lower()
+        self._render_view(reset_scroll=True)
+
+    def _update_headings(self) -> None:
+        for column in SORTABLE_COLUMNS:
+            label = HEADINGS[column]
+            if column == self.sort_column:
+                label += SORT_ARROWS[self.sort_reverse]
+            self.tree.heading(column, text=label)
+
+    def _on_heading_click(self, column: str) -> None:
+        if self.busy or self.rendering or not self.rows or column not in SORTABLE_COLUMNS:
+            return
+        if self.sort_column == column:
+            if self.sort_reverse:
+                # Third click on the same column: back to the plan's natural order.
+                self.sort_column = None
+                self.sort_reverse = False
+            else:
+                self.sort_reverse = True
+        else:
+            self.sort_column = column
+            self.sort_reverse = column == "size"  # biggest files first on the first click
+        self._update_headings()
+        self._render_view(reset_scroll=True)
+
+    def _reset_view_state(self) -> None:
+        if self._filter_job is not None:
+            try:
+                self.root.after_cancel(self._filter_job)
+            except Exception:
+                pass
+            self._filter_job = None
+        self._suspend_filter = True
+        self.filter_var.set("")
+        self._suspend_filter = False
+        self.filter_text = ""
+        self.filter_clear.pack_forget()
+        self.sort_column = None
+        self.sort_reverse = False
+        self._update_headings()
+
     # ---- tree rows -------------------------------------------------------
 
-    def _row_values(self, row: dict) -> tuple[str, ...]:
-        item: core.PlanItem = row["item"]
-        try:
-            destination = str(item.dst.relative_to(self.folder)) if self.folder else str(item.dst)
-        except ValueError:
-            destination = str(item.dst)
-        action = "Duplicate" if item.action == "duplicate" else "Move"
-        return (
-            CHECK_ON if row["include"] else CHECK_OFF,
-            action,
-            item.src.name,
-            item.category,
-            destination,
-            core.human_size(item.size),
-        )
+    @staticmethod
+    def _make_rows(result: core.ScanResult) -> list[dict]:
+        rows: list[dict] = []
+        for order, item in enumerate(result.items):
+            name = item.src.name
+            try:
+                destination = str(item.dst.relative_to(result.folder))
+            except ValueError:
+                destination = str(item.dst)
+            action = "Duplicate" if item.action == "duplicate" else "Move"
+            rows.append(
+                {
+                    "item": item,
+                    "include": True,
+                    "iid": f"r{order}",
+                    "order": order,
+                    "action": action,
+                    "name": name,
+                    "category": item.category,
+                    "dest": destination,
+                    "size": item.size,
+                    "size_text": core.human_size(item.size),
+                    "haystack": f"{name} {item.category} {destination} {action}".lower(),
+                }
+            )
+        return rows
 
-    def _row_tags(self, row: dict) -> tuple[str, ...]:
-        if not row["include"]:
-            return ("excluded",)
-        return ("duplicate",) if row["item"].action == "duplicate" else ("organize",)
+    def _cancel_render(self) -> None:
+        self._render_generation += 1
+        if self._render_job is not None:
+            try:
+                self.root.after_cancel(self._render_job)
+            except Exception:
+                pass
+            self._render_job = None
+        self.rendering = False
 
-    def _populate_tree(self) -> None:
-        self.tree.delete(*self.tree.get_children())
-        for index, row in enumerate(self.rows):
-            iid = str(index)
-            row["iid"] = iid
-            self.tree.insert("", "end", iid=iid, values=self._row_values(row), tags=self._row_tags(row))
-        if self.rows:
+    def _update_empty_message(self) -> None:
+        if not self.rows:
+            self._show_empty(self._scan_empty_text)
+        elif not self._view and self.filter_text:
+            self._show_empty(
+                f"No files match \u201c{self.filter_var.get().strip()}\u201d.\nPress Esc in the filter box to clear it."
+            )
+        else:
             self._hide_empty()
+
+    def _render_view(self, reset_scroll: bool = False) -> None:
+        """Rebuild the visible rows (filter + sort), inserting them in small UI-friendly chunks."""
+        self._cancel_render()
+        generation = self._render_generation
+        self.tree.delete(*self.tree.get_children())
+        self._displayed = set()
+        self._view = view_rows(self.rows, self.filter_text, self.sort_column, self.sort_reverse)
+        self.rendering = True
+        if reset_scroll:
+            self.tree.yview_moveto(0)
+        self._update_empty_message()
         self._sync_buttons()
+        self._render_chunk(generation, 0)
+
+    def _render_chunk(self, generation: int, start: int) -> None:
+        if generation != self._render_generation:
+            return
+        end = min(start + RENDER_CHUNK, len(self._view))
+        tree = self.tree
+        for row in self._view[start:end]:
+            iid = row["iid"]
+            tree.insert("", "end", iid=iid, values=row_values(row), tags=row_tags(row))
+            self._displayed.add(iid)
+        if start == 0 and end > 0:
+            self._hide_empty()
+        if end < len(self._view):
+            self._render_job = self.root.after(1, self._render_chunk, generation, end)
+        else:
+            self._render_job = None
+            self.rendering = False
+            self._sync_buttons()
 
     def _toggle(self, iid: str) -> None:
         if self.busy:
             return
-        try:
-            row = self.rows[int(iid)]
-        except (ValueError, IndexError):
+        row = self._row_by_iid.get(iid)
+        if row is None or iid not in self._displayed:
             return
         row["include"] = not row["include"]
         self.tree.set(iid, "include", CHECK_ON if row["include"] else CHECK_OFF)
-        self.tree.item(iid, tags=self._row_tags(row))
+        self.tree.item(iid, tags=row_tags(row))
         self._sync_buttons()
 
     def _on_click(self, event) -> str | None:
@@ -506,15 +789,20 @@ class JanitorApp:
         self._set_all_included(False)
 
     def _set_all_included(self, include: bool) -> None:
-        if self.busy or not self.rows:
+        if self.busy or self.rendering or not self.rows:
             return
+        changed = False
+        displayed = self._displayed
         for row in self.rows:
             if row["include"] != include:
                 row["include"] = include
+                changed = True
                 iid = row["iid"]
-                self.tree.set(iid, "include", CHECK_ON if include else CHECK_OFF)
-                self.tree.item(iid, tags=self._row_tags(row))
-        self._sync_buttons()
+                if iid in displayed:
+                    self.tree.set(iid, "include", CHECK_ON if include else CHECK_OFF)
+                    self.tree.item(iid, tags=row_tags(row))
+        if changed:
+            self._sync_buttons()
 
     # ---- actions ---------------------------------------------------------
 
@@ -538,6 +826,13 @@ class JanitorApp:
         except OSError as exc:
             messagebox.showerror("Couldn't open folder", str(exc), parent=self.root)
 
+    def _on_group_toggle(self) -> None:
+        if self.busy or self.rendering:
+            return
+        # Re-plan the current folder with the new grouping so the preview stays truthful.
+        if self.folder is not None and self.folder.is_dir():
+            self._begin_scan(self.folder)
+
     # ---- scanning ----------------------------------------------------------
 
     def start_scan(self) -> None:
@@ -555,48 +850,91 @@ class JanitorApp:
         self._begin_scan(folder)
 
     def _begin_scan(self, folder: Path) -> None:
+        self._scan_serial += 1
+        serial = self._scan_serial
+        self._cancel_render()
+        group_by = "month" if self.month_var.get() else "type"
         self.path_var.set(str(folder))
         self._set_busy(True)
         self.summary_var.set("Scanning\u2026")
         self._show_empty("Scanning\u2026")
-        threading.Thread(target=self._scan_worker, args=(folder,), daemon=True).start()
+        threading.Thread(target=self._scan_worker, args=(folder, group_by, serial), daemon=True).start()
 
-    def _scan_worker(self, folder: Path) -> None:
+    def _scan_worker(self, folder: Path, group_by: str, serial: int) -> None:
+        last_post = [0.0]
+
+        def progress(stage: str, done: int, total: int) -> None:
+            now = time.monotonic()
+            # Throttle UI updates so hashing thousands of candidates can't flood the queue.
+            if done >= total or now - last_post[0] >= 0.1:
+                last_post[0] = now
+                self._post(self._scan_progress, serial, stage, done, total)
+
         try:
-            result = core.scan_folder(folder)
+            result = core.scan_folder(folder, group_by=group_by, progress=progress)
         except Exception as exc:  # noqa: BLE001
-            self._post(self._scan_failed, str(exc))
+            self._post(self._scan_failed, serial, str(exc))
         else:
-            self._post(self._scan_done, result)
+            self._post(self._scan_done, serial, result)
 
-    def _scan_done(self, result: core.ScanResult) -> None:
+    def _scan_progress(self, serial: int, stage: str, done: int, total: int) -> None:
+        if serial != self._scan_serial or not self.busy:
+            return
+        if stage == "hashing" and total:
+            line = f"Scanning\u2026 checking for duplicate content ({done:,}/{total:,})"
+        else:
+            line = "Scanning\u2026"
+        self.summary_var.set(line)
+        if self.empty_label.winfo_ismapped():
+            self.empty_label.config(text=line)
+
+    def _scan_done(self, serial: int, result: core.ScanResult) -> None:
+        if serial != self._scan_serial:
+            return
+        self.scan_result = result
         self.folder = result.folder
-        self.rows = [{"item": item, "include": True, "iid": ""} for item in result.items]
-        self._populate_tree()
+        self.rows = self._make_rows(result)
+        self._row_by_iid = {row["iid"]: row for row in self.rows}
+        self._reset_view_state()
+        self._scan_empty_text = self._empty_text_for(result)
         self.summary_var.set(self._describe_scan(result))
-        if not self.rows:
-            if result.scanned == 0:
-                self._show_empty("This folder is empty \u2014 nothing to tidy.")
-            elif result.untouched:
-                self._show_empty(f"Nothing to tidy here \u2014 the {_plural(result.untouched, 'unmatched file')} will stay where they are.")
-            else:
-                self._show_empty("Nothing to tidy here \u2014 this folder is already clean.")
+        self._render_view(reset_scroll=True)
         self._set_busy(False)
         self._refresh_undo()
 
-    def _scan_failed(self, message: str) -> None:
+    def _scan_failed(self, serial: int, message: str) -> None:
+        if serial != self._scan_serial:
+            return
+        self._cancel_render()
+        self.scan_result = None
         self.rows = []
-        self._populate_tree()
-        self._set_busy(False)
+        self._row_by_iid = {}
+        self._view = []
+        self._displayed = set()
+        self._reset_view_state()
+        self.tree.delete(*self.tree.get_children())
+        self._scan_empty_text = "The scan failed \u2014 see the message for details."
+        self._show_empty(self._scan_empty_text)
         self.summary_var.set("The scan failed.")
-        self._show_empty("The scan failed \u2014 see the message for details.")
+        self._set_busy(False)
         messagebox.showerror("Scan failed", message, parent=self.root)
+
+    @staticmethod
+    def _empty_text_for(result: core.ScanResult) -> str:
+        if result.scanned == 0:
+            return "This folder is empty \u2014 nothing to tidy."
+        if result.untouched:
+            return f"Nothing to tidy here \u2014 the {_plural(result.untouched, 'unmatched file')} will stay where they are."
+        return "Nothing to tidy here \u2014 this folder is already clean."
 
     @staticmethod
     def _describe_scan(result: core.ScanResult) -> str:
         parts = [f"{_plural(result.scanned, 'file')} scanned"]
         if result.organize_count:
-            parts.append(f"{result.organize_count} to organize")
+            if result.group_by == "month":
+                parts.append(f"{result.organize_count} to file by month")
+            else:
+                parts.append(f"{result.organize_count} to organize")
         if result.duplicate_count:
             parts.append(f"{_plural(result.duplicate_count, 'duplicate')} to set aside")
         if result.untouched:
@@ -608,7 +946,7 @@ class JanitorApp:
     # ---- applying ----------------------------------------------------------
 
     def start_apply(self) -> None:
-        if self.busy or self.folder is None:
+        if self.busy or self.rendering or self.folder is None:
             return
         chosen = [row["item"] for row in self.rows if row["include"]]
         if not chosen:
@@ -619,7 +957,8 @@ class JanitorApp:
         organized = len(chosen) - duplicates
         details = []
         if organized:
-            details.append(f"{_plural(organized, 'file')} filed into type folders")
+            folder_kind = "month folders" if self.scan_result and self.scan_result.group_by == "month" else "type folders"
+            details.append(f"{_plural(organized, 'file')} filed into {folder_kind}")
         if duplicates:
             details.append(f"{_plural(duplicates, 'duplicate')} moved into _Duplicates")
         message = (
@@ -631,16 +970,30 @@ class JanitorApp:
             return
 
         self._set_busy(True)
+        self.summary_var.set(f"Moving\u2026 0 of {len(chosen):,}")
         # Non-daemon thread: even if the window is closed, an in-flight move must finish and be journaled.
         threading.Thread(target=self._apply_worker, args=(folder, chosen), daemon=False).start()
 
     def _apply_worker(self, folder: Path, chosen: list[core.PlanItem]) -> None:
+        total = len(chosen)
+        last_post = [0.0]
+
+        def progress(done: int, _total: int) -> None:
+            now = time.monotonic()
+            if done >= total or now - last_post[0] >= 0.08:
+                last_post[0] = now
+                self._post(self._apply_progress, done, total)
+
         try:
-            result = core.apply_items(folder, chosen)
+            result = core.apply_items(folder, chosen, progress=progress)
         except Exception as exc:  # noqa: BLE001
             self._post(self._operation_failed, "Apply failed", str(exc))
         else:
             self._post(self._apply_done, result)
+
+    def _apply_progress(self, done: int, total: int) -> None:
+        if self.busy:
+            self.summary_var.set(f"Moving\u2026 {done:,} of {total:,}")
 
     def _apply_done(self, result: core.ApplyResult) -> None:
         self._set_busy(False)
@@ -666,7 +1019,7 @@ class JanitorApp:
     # ---- undo ---------------------------------------------------------------
 
     def start_undo(self) -> None:
-        if self.busy:
+        if self.busy or self.rendering:
             return
         info = core.undo_info()
         if not info:
@@ -679,6 +1032,7 @@ class JanitorApp:
         if not messagebox.askokcancel("Undo last run?", message, icon="question", parent=self.root):
             return
         self._set_busy(True)
+        self.summary_var.set("Restoring files\u2026")
         threading.Thread(target=self._undo_worker, daemon=False).start()
 
     def _undo_worker(self) -> None:
@@ -709,6 +1063,8 @@ class JanitorApp:
     def _operation_failed(self, title: str, message: str) -> None:
         self._set_busy(False)
         self._refresh_undo()
+        if self.scan_result is not None:
+            self.summary_var.set(self._describe_scan(self.scan_result))
         messagebox.showerror(title, message, parent=self.root)
 
     # ---- updates -----------------------------------------------------------

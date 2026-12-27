@@ -21,8 +21,13 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
 from . import APP_NAME
+
+ProgressFn = Callable[[str, int, int], None]      # progress(stage, done, total) while scanning
+ApplyProgressFn = Callable[[int, int], None]      # progress(done, total) while applying
+GROUP_BY_CHOICES = ("type", "month")
 
 # --------------------------------------------------------------------------
 # Categories
@@ -114,6 +119,7 @@ class ScanResult:
     organize_count: int = 0
     duplicate_count: int = 0
     total_bytes: int = 0
+    group_by: str = "type"    # "type" (category folders) or "month" (YYYY-MM folders)
 
 
 @dataclass
@@ -196,14 +202,18 @@ def validate_folder(folder: str | os.PathLike) -> Path:
 
 
 def _file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
+    """SHA-256 of a file. Uses the C-level `file_digest` helper when available (3.11+)."""
     with open(path, "rb") as handle:
+        file_digest = getattr(hashlib, "file_digest", None)
+        if file_digest is not None:
+            return file_digest(handle, "sha256").hexdigest()
+        digest = hashlib.sha256()
         while True:
             chunk = handle.read(HASH_CHUNK)
             if not chunk:
                 break
             digest.update(chunk)
-    return digest.hexdigest()
+        return digest.hexdigest()
 
 
 def _unique_path(desired: Path, reserved: set[str] | None = None) -> Path:
@@ -229,65 +239,95 @@ def _unique_path(desired: Path, reserved: set[str] | None = None) -> Path:
 # --------------------------------------------------------------------------
 
 
-def _duplicate_groups(files: list[Path]) -> dict[Path, list[Path]]:
+def _duplicate_groups(
+    entries: list[tuple[Path, int, float]],
+    progress: ProgressFn | None = None,
+) -> dict[Path, list[Path]]:
     """Map each redundant file to the copies it duplicates.
 
-    Files are grouped by size first, then hashed (SHA-256). Within a group of
-    identical files the earliest-modified copy (then alphabetical) is kept.
+    `entries` holds (path, size, mtime) captured during the directory listing,
+    so no file is stat-ed twice. Files are grouped by size first and only
+    same-size candidates are hashed (SHA-256). Within a group of identical
+    files the earliest-modified copy (then alphabetical) is kept.
     """
-    by_size: dict[int, list[Path]] = {}
-    for path in files:
+    by_size: dict[int, list[tuple[Path, int, float]]] = {}
+    for entry in entries:
+        by_size.setdefault(entry[1], []).append(entry)
+
+    candidates = [entry for group in by_size.values() if len(group) > 1 for entry in group]
+    if not candidates:
+        return {}
+
+    total = len(candidates)
+    if progress:
+        progress("hashing", 0, total)
+    by_hash: dict[tuple[int, str], list[tuple[Path, int, float]]] = {}
+    hashed = 0
+    for path, size, _mtime in candidates:
         try:
-            by_size.setdefault(path.stat().st_size, []).append(path)
+            digest = _file_digest(path)
         except OSError:
-            continue
+            digest = None
+        if digest is not None:
+            by_hash.setdefault((size, digest), []).append((path, size, _mtime))
+        hashed += 1
+        if progress:
+            progress("hashing", hashed, total)
+
     redundant: dict[Path, list[Path]] = {}
-    for same_size in by_size.values():
-        if len(same_size) < 2:
+    for group in by_hash.values():
+        if len(group) < 2:
             continue
-        by_hash: dict[str, list[Path]] = {}
-        for path in same_size:
-            try:
-                by_hash.setdefault(_file_digest(path), []).append(path)
-            except OSError:
-                continue
-        for group in by_hash.values():
-            if len(group) < 2:
-                continue
-            try:
-                ordered = sorted(group, key=lambda p: (p.stat().st_mtime, p.name.lower()))
-            except OSError:
-                ordered = sorted(group, key=lambda p: p.name.lower())
-            keeper, copies = ordered[0], ordered[1:]
-            for copy in copies:
-                redundant[copy] = [keeper, *[c for c in copies if c is not copy]]
+        ordered = sorted(group, key=lambda e: (e[2], e[0].name.lower()))
+        keeper = ordered[0][0]
+        copies = [entry[0] for entry in ordered[1:]]
+        for copy in copies:
+            redundant[copy] = [keeper, *[c for c in copies if c is not copy]]
     return redundant
 
 
-def scan_folder(folder: str | os.PathLike) -> ScanResult:
-    """Inspect a folder and return a preview plan. Touches nothing on disk."""
+def scan_folder(
+    folder: str | os.PathLike,
+    *,
+    group_by: str = "type",
+    progress: ProgressFn | None = None,
+) -> ScanResult:
+    """Inspect a folder and return a preview plan. Touches nothing on disk.
+
+    group_by="type"   files go to category folders (Images, Documents, ...);
+                      files with unknown extensions are left alone.
+    group_by="month"  every file goes to a YYYY-MM folder based on its
+                      last-modified time (duplicates still go to _Duplicates).
+
+    `progress(stage, done, total)` is called while hashing duplicate candidates.
+    """
+    if group_by not in GROUP_BY_CHOICES:
+        raise ValueError(f"group_by must be one of {GROUP_BY_CHOICES}")
     root = validate_folder(folder)
-    result = ScanResult(folder=root)
+    result = ScanResult(folder=root, group_by=group_by)
 
-    files: list[Path] = []
-    for entry in sorted(root.iterdir(), key=lambda p: p.name.lower()):
-        try:
-            if entry.is_symlink() or not entry.is_file():
+    # One stat per entry: size and mtime are reused for hashing, keeper choice and month grouping.
+    # os.scandir's is_file() uses the directory entry type on Windows, so no extra stat is needed.
+    entries: list[tuple[Path, int, float]] = []
+    with os.scandir(root) as iterator:
+        for dirent in sorted(iterator, key=lambda entry: entry.name.lower()):
+            if dirent.name.startswith(".") or dirent.name.lower() in IGNORED_NAMES:
                 continue
-        except OSError:
-            continue
-        if entry.name.startswith(".") or entry.name.lower() in IGNORED_NAMES:
-            continue
-        files.append(entry)
+            try:
+                if dirent.is_symlink() or not dirent.is_file(follow_symlinks=False):
+                    continue
+                stat = dirent.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            entries.append((Path(dirent.path), stat.st_size, stat.st_mtime))
 
-    result.scanned = len(files)
-    redundant = _duplicate_groups(files)
+    result.scanned = len(entries)
+    redundant = _duplicate_groups(entries, progress)
     reserved: set[str] = set()
     organized: list[PlanItem] = []
     duplicates: list[PlanItem] = []
 
-    for path in files:
-        size = path.stat().st_size
+    for path, size, mtime in entries:
         if path in redundant:
             keeper = redundant[path][0]
             desired = root / DUPLICATES_DIR / path.name
@@ -304,10 +344,13 @@ def scan_folder(folder: str | os.PathLike) -> ScanResult:
                 )
             )
             continue
-        category = category_for(path.name)
-        if category is None:
-            result.untouched += 1
-            continue
+        if group_by == "month":
+            category = time.strftime("%Y-%m", time.localtime(mtime))
+        else:
+            category = category_for(path.name)
+            if category is None:
+                result.untouched += 1
+                continue
         desired = root / category / path.name
         dst = _unique_path(desired, reserved)
         reserved.add(str(dst).lower())
@@ -388,50 +431,63 @@ def _cleanup_empty_dirs(start: Path, stop: Path) -> None:
         current = current.parent
 
 
-def apply_items(folder: str | os.PathLike, items: list[PlanItem]) -> ApplyResult:
-    """Move the selected items. Records successful moves so they can be undone."""
+def apply_items(
+    folder: str | os.PathLike,
+    items: list[PlanItem],
+    *,
+    progress: ApplyProgressFn | None = None,
+) -> ApplyResult:
+    """Move the selected items. Records successful moves so they can be undone.
+
+    `progress(done, total)` is called after each item has been handled.
+    """
     root = validate_folder(folder)
     result = ApplyResult()
     moves: list[dict] = []
+    total = len(items)
 
-    for item in items:
-        src = Path(item.src)
+    for index, item in enumerate(items, start=1):
         try:
-            if src.parent != root:
-                raise ValueError("file is not directly inside the chosen folder")
-            if not src.is_file():
-                raise FileNotFoundError("file no longer exists")
-            # Re-validate destination now; the folder may have changed since scanning.
-            desired = Path(item.dst)
+            src = Path(item.src)
             try:
-                rel_dst = desired.relative_to(root)
-            except ValueError as exc:
-                raise ValueError("destination is outside the chosen folder") from exc
-            if ".." in rel_dst.parts:
-                raise ValueError("destination is outside the chosen folder")
-            final_dst = _unique_path(desired)
-            final_dst.parent.mkdir(parents=True, exist_ok=True)
-            size = src.stat().st_size
-            shutil.move(str(src), str(final_dst))
-        except Exception as exc:  # noqa: BLE001 - report every failure per file
-            result.errors.append(f"{src.name}: {exc}")
-            continue
+                if src.parent != root:
+                    raise ValueError("file is not directly inside the chosen folder")
+                if not src.is_file():
+                    raise FileNotFoundError("file no longer exists")
+                # Re-validate destination now; the folder may have changed since scanning.
+                desired = Path(item.dst)
+                try:
+                    rel_dst = desired.relative_to(root)
+                except ValueError as exc:
+                    raise ValueError("destination is outside the chosen folder") from exc
+                if ".." in rel_dst.parts:
+                    raise ValueError("destination is outside the chosen folder")
+                final_dst = _unique_path(desired)
+                final_dst.parent.mkdir(parents=True, exist_ok=True)
+                size = src.stat().st_size
+                shutil.move(str(src), str(final_dst))
+            except Exception as exc:  # noqa: BLE001 - report every failure per file
+                result.errors.append(f"{src.name}: {exc}")
+                continue
 
-        result.moved += 1
-        result.bytes_moved += size
-        if item.action == "duplicate":
-            result.moved_duplicates += 1
-        else:
-            result.moved_organize += 1
-        moves.append(
-            {
-                "src": str(src.relative_to(root)),
-                "dst": str(final_dst.relative_to(root)),
-                "action": item.action,
-                "category": item.category,
-                "size": size,
-            }
-        )
+            result.moved += 1
+            result.bytes_moved += size
+            if item.action == "duplicate":
+                result.moved_duplicates += 1
+            else:
+                result.moved_organize += 1
+            moves.append(
+                {
+                    "src": str(src.relative_to(root)),
+                    "dst": str(final_dst.relative_to(root)),
+                    "action": item.action,
+                    "category": item.category,
+                    "size": size,
+                }
+            )
+        finally:
+            if progress:
+                progress(index, total)
 
     if moves:
         runs = _load_journal()

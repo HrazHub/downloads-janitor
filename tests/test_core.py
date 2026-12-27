@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -269,6 +270,101 @@ class ApplyUndoTests(JanitorTestCase):
         self.assertEqual(core.human_size(1023), "1023 B")
         self.assertEqual(core.human_size(1024), "1.0 KB")
         self.assertEqual(core.human_size(5 * 1024 * 1024), "5.0 MB")
+
+
+class MonthGroupingTests(JanitorTestCase):
+    @staticmethod
+    def _ts(year: int, month: int, day: int) -> float:
+        return time.mktime((year, month, day, 12, 0, 0, 0, 0, -1))
+
+    def test_default_grouping_is_by_type(self) -> None:
+        self.make("photo.jpg")
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual(plan.group_by, "type")
+        self.assertEqual(plan.items[0].category, "Images")
+
+    def test_invalid_group_by_is_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            core.scan_folder(self.downloads, group_by="week")
+
+    def test_month_mode_files_all_files_by_modified_month(self) -> None:
+        self.make("photo.jpg", b"jpeg", mtime=self._ts(2026, 1, 15))
+        self.make("clip.mp4", b"video", mtime=self._ts(2026, 3, 2))
+        self.make("mystery.xyz", b"unknown ext", mtime=self._ts(2026, 1, 20))
+        self.make("dup-a.txt", b"same", mtime=self._ts(2026, 2, 1))
+        self.make("dup-b.txt", b"same", mtime=self._ts(2026, 2, 5))
+
+        plan = core.scan_folder(self.downloads, group_by="month")
+        self.assertEqual(plan.group_by, "month")
+        dest = {item.src.name: item.dst.relative_to(self.downloads).as_posix() for item in plan.items}
+        self.assertEqual(dest["photo.jpg"], "2026-01/photo.jpg")
+        self.assertEqual(dest["clip.mp4"], "2026-03/clip.mp4")
+        self.assertEqual(dest["mystery.xyz"], "2026-01/mystery.xyz")
+        self.assertEqual(dest["dup-a.txt"], "2026-02/dup-a.txt")
+        self.assertEqual(dest["dup-b.txt"], "_Duplicates/dup-b.txt")
+        self.assertEqual(plan.untouched, 0)
+        self.assertEqual(plan.organize_count, 4)
+        self.assertEqual(plan.duplicate_count, 1)
+        by_name = {item.src.name: item for item in plan.items}
+        self.assertEqual(by_name["photo.jpg"].category, "2026-01")
+        self.assertEqual(by_name["dup-b.txt"].action, "duplicate")
+
+    def test_month_mode_apply_and_undo(self) -> None:
+        self.make("photo.jpg", b"jpeg", mtime=self._ts(2026, 1, 15))
+        self.make("clip.mp4", b"video", mtime=self._ts(2026, 3, 2))
+        plan = core.scan_folder(self.downloads, group_by="month")
+        result = core.apply_items(self.downloads, plan.items)
+        self.assertEqual(result.errors, [])
+        self.assertTrue((self.downloads / "2026-01" / "photo.jpg").is_file())
+        self.assertTrue((self.downloads / "2026-03" / "clip.mp4").is_file())
+
+        undo = core.undo_last()
+        self.assertEqual(undo.restored, 2)
+        self.assertEqual(self.names(self.downloads), {"photo.jpg", "clip.mp4"})
+        self.assertFalse((self.downloads / "2026-01").exists())
+        self.assertFalse((self.downloads / "2026-03").exists())
+
+
+class ProgressTests(JanitorTestCase):
+    def test_scan_reports_hashing_progress(self) -> None:
+        self.make("a.bin", b"1111", mtime=100)
+        self.make("b.bin", b"1111", mtime=200)
+        self.make("c.bin", b"1111", mtime=300)
+        self.make("d.dat", b"22222", mtime=100)
+        self.make("e.dat", b"22222", mtime=200)
+        self.make("unique.txt", b"only one of this size")
+        events: list[tuple] = []
+        core.scan_folder(self.downloads, progress=lambda *ev: events.append(ev))
+        self.assertEqual({event[0] for event in events}, {"hashing"})
+        self.assertEqual(events[0], ("hashing", 0, 5))
+        self.assertEqual([event[1] for event in events], [0, 1, 2, 3, 4, 5])
+        self.assertTrue(all(event[2] == 5 for event in events))
+
+    def test_no_progress_without_size_collisions(self) -> None:
+        self.make("a.txt", b"a")
+        self.make("b.txt", b"bb")
+        self.make("c.txt", b"ccc")
+        events: list[tuple] = []
+        core.scan_folder(self.downloads, progress=lambda *ev: events.append(ev))
+        self.assertEqual(events, [])
+
+    def test_apply_reports_progress_even_for_failed_items(self) -> None:
+        self.make("a.png", b"a")
+        self.make("b.png", b"b")
+        self.make("c.png", b"c")
+        plan = core.scan_folder(self.downloads)
+        (self.downloads / "b.png").unlink()  # second item will fail
+        events: list[tuple[int, int]] = []
+        result = core.apply_items(self.downloads, plan.items, progress=lambda done, total: events.append((done, total)))
+        self.assertEqual(events, [(1, 3), (2, 3), (3, 3)])
+        self.assertEqual(result.moved, 2)
+        self.assertEqual(len(result.errors), 1)
+
+    def test_apply_progress_with_no_items(self) -> None:
+        events: list[tuple[int, int]] = []
+        result = core.apply_items(self.downloads, [], progress=lambda done, total: events.append((done, total)))
+        self.assertEqual(events, [])
+        self.assertEqual(result.moved, 0)
 
 
 if __name__ == "__main__":

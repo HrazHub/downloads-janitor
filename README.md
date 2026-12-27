@@ -10,7 +10,7 @@ A tiny offline Windows desktop app (single `.exe`, no installer, no Python neede
 ## What it does
 
 1. **Preview first.** Pick a folder and hit *Scan folder*. You get a table of every planned move — nothing on disk changes yet.
-2. **Sort by type.** Files sitting directly in the chosen folder are filed into category sub-folders:
+2. **Sort by type — or by month.** Files sitting directly in the chosen folder are filed into category sub-folders:
 
    | Folder | Extensions (examples) |
    | --- | --- |
@@ -22,9 +22,9 @@ A tiny offline Windows desktop app (single `.exe`, no installer, no Python neede
    | `Installers` | exe, msi, msix, appx |
    | `Code` | py, js, ts, json, html, css, c, cpp, java, cs, go, rs, sh, ps1, yml, … |
 
-   Files with unknown extensions stay exactly where they are.
+   Files with unknown extensions stay exactly where they are. Prefer date folders? Tick **Group by month** before scanning and every file is filed into a `YYYY-MM` folder based on when it was last modified (unknown extensions are filed too; exact duplicates still go to `_Duplicates\`).
 3. **Set aside exact duplicates.** Files with identical content (SHA-256 match, same size) are moved to `_Duplicates\`. The earliest-modified copy is kept and filed normally; copies set aside are never deleted.
-4. **Pick and choose.** Click a checkbox (or double-click a row, or press Space) to exclude anything you want left alone. *Select all* / *Select none* are in the toolbar.
+4. **Pick and choose.** Click a checkbox (or double-click a row, or press Space) to exclude anything you want left alone. *Select all* / *Select none* are in the toolbar. Use the **Filter** box (`Ctrl+F`) to narrow a big plan by file name, category, destination or action — multiple words must all match, e.g. `photo duplicate` — and click a column heading to sort by action, file, category, destination or size (click again to reverse, a third time to restore the default order).
 5. **Apply — and undo in one click.** Every applied run is journaled. *Undo last run* moves the files back and removes folders it created if they are empty.
 
 ## Automatic updates
@@ -58,7 +58,10 @@ The undo journal lives at `%APPDATA%\DownloadsJanitor\journal.json` (last 20 run
 | `F5` / `Enter` in the folder box | Scan |
 | `Space` | Toggle the selected row(s) |
 | `Ctrl+A` | Select all rows |
+| `Ctrl+F` | Jump to the filter box |
+| `Esc` in the filter box | Clear the filter |
 | Double-click a row / click its checkbox | Toggle that row |
+| Click a column heading | Sort ascending → descending → default order |
 
 ## Build from source
 
@@ -77,7 +80,7 @@ Output: a single ~10 MB `dist\DownloadsJanitor.exe` (one-file, windowed, with em
 python -m unittest discover -s tests -v
 ```
 
-36 unit tests cover categorization, duplicate grouping, name collisions, apply, partial failures, undo, undo conflicts, multi-run undo, corrupt-journal recovery, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
+56 unit tests cover categorization (including month grouping), duplicate grouping, name collisions, apply, partial failures, scan/apply progress, undo, undo conflicts, multi-run undo, corrupt-journal recovery, filter and sort view helpers, version comparison, release parsing, download verification (checksum/size/interruption/caching), and the Windows install helper.
 
 ## Releasing a new version
 
@@ -108,9 +111,10 @@ assets/janitor.ico              app icon (16–256 px)
 assets/icon_preview.png         preview of the icon
 tests/test_core.py              core unit tests
 tests/test_updater.py           updater unit tests (incl. live install-helper test on Windows)
+tests/test_gui_view.py          filter/sort/row-rendering view helper tests
 build.ps1                       one-command PyInstaller build
 version_info.txt                Windows file properties for the exe
-release-notes/v1.0.0.md         release notes embedded into the GitHub release
+release-notes/                  release notes embedded into each GitHub release
 .github/workflows/ci.yml        tests + build on pushes and PRs
 .github/workflows/release.yml   tests + build + publish on v* tags
 dist/DownloadsJanitor.exe       locally built app (not committed)
@@ -118,7 +122,8 @@ dist/DownloadsJanitor.exe       locally built app (not committed)
 
 ## How it works (short version)
 
-- **Planning** groups files by size, hashes only same-size candidates, and picks the keeper per duplicate group by earliest modified time. Destination paths are reserved while planning so two items can never claim the same name.
+- **Planning** reads the folder in one `os.scandir` pass (one stat per file, reused for size, duplicate keeper and month grouping), groups files by size, hashes only same-size candidates with SHA-256 via the C-level `file_digest` helper, and picks the keeper per duplicate group by earliest modified time. Destination paths are reserved while planning so two items can never claim the same name.
+- **Rendering** inserts table rows in chunks of 200 and filters after a short typing pause, so even a plan with thousands of files keeps the window responsive. Scanning reports duplicate-hash progress, and applying reports moves as they complete.
 - **Applying** re-validates every move at the moment it happens (source still exists, destination still inside the folder, destination free) and records successful moves as paths relative to the folder. One bad file doesn't stop the rest; failures are listed per file.
 - **Undoing** pops the last run and walks the moves in reverse, cleaning up now-empty folders as it goes.
 - **Updating** reads `/releases/latest`, ignores drafts/prereleases and releases without a `DownloadsJanitor.exe` asset, compares dotted versions, downloads to a temp folder, verifies size + SHA-256, then spawns a hidden PowerShell helper that waits for the app's PID to exit, copies the new exe over the old one with retries, and restarts it.
