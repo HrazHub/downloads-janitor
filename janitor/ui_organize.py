@@ -817,7 +817,7 @@ class OrganizeMixin:
         threading.Thread(target=self._scan_worker, args=(folder, group_by, serial), daemon=True).start()
 
     def _auto_scan(self, path_text: str) -> None:
-        if self.busy or not path_text:
+        if self.busy or not path_text or self._in_maintenance():
             return
         try:
             folder = core.validate_folder(path_text)

@@ -44,6 +44,27 @@ The app keeps itself current using public GitHub Releases — no accounts, token
 - Updates are only installed by the packaged `.exe`; a source checkout shows the banner and notes but won't try to replace itself.
 - Update checks run only when you open the app (if enabled in Settings) or when you click the link — never in the background while it's closed.
 
+## Maintenance screen (v2.0.1+)
+
+While a big release is being built, the app can show a full-window **Under maintenance** notice instead of the workspace. The switch is the tiny [`maintenance.json`](maintenance.json) file at the root of the repository:
+
+```json
+{
+  "active": true,
+  "headline": "Something big is on the way.",
+  "message": "We're preparing the biggest Downloads Janitor update yet — bigger than v2.0.0. ...",
+  "eta": "Back soon",
+  "updated": "2026-12-28"
+}
+```
+
+- **How it works** — packaged builds fetch `maintenance.json` from `main` at startup and periodically while open (every 30 seconds while maintenance is on, every 5 minutes otherwise). When `"active"` is the JSON boolean `true`, the workspace is replaced by the maintenance screen.
+- **Updating the notice** — edit `headline`, `message`, `eta` and `updated` on `main`; open apps pick up the change on the next check. Set `"active": false` to end maintenance: screens close on their own within about 30 seconds and the workspace returns — no new release needed.
+- **Still usable for updates** — the screen shows *Check status now*, *Check for updates* and *Changelog* (`F1`), and if a newer release exists it offers *Install update* and *What's new* right on the screen. You can update directly from maintenance to the next big version.
+- **Restart-safe** — the last active notice is cached in `maintenance_cache.json` in the app data folder (`%APPDATA%\DownloadsJanitor\`), so restarting during maintenance shows the screen immediately while refreshing live status.
+- **Offline-first / fail-open** — if the status file can't be reached, is malformed, or there is no cached notice, the app works normally. Cached notices expire after 24 hours, so an offline install can never be stuck in maintenance. Notice text is clamped (headline 100 chars, message 900 chars, ETA 60) and the download is capped at 16 KB.
+- **Testing** — set `JANITOR_MAINTENANCE_URL` to another URL (or a `file://` path) to point the check elsewhere. Source checkouts skip the remote check unless that override is set, so running from source never locks you out. Packaged builds check the repository file (or the override) always.
+
 ## Safety rules
 
 - **Moves only** — there is no delete function anywhere in the app.

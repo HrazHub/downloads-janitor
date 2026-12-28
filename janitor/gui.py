@@ -17,9 +17,10 @@ import webbrowser
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
-from . import APP_NAME, __version__, changelog, core, prefs, updater
+from . import APP_NAME, __version__, changelog, core, maintenance, prefs, updater
 from .ui_duplicates import DuplicatesMixin
 from .ui_history import HistoryMixin
+from .ui_maintenance import MaintenanceMixin
 from .ui_organize import OrganizeMixin
 from .ui_settings import SettingsMixin
 from .ui_theme import (
@@ -59,7 +60,7 @@ __all__ = [
 ]
 
 
-class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
+class JanitorApp(MaintenanceMixin, SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
         self.settings = prefs.load_settings()
@@ -107,6 +108,12 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
         self._pending_theme_job: str | None = None
         self._history_runs: list[dict] = []
         self._history_by_iid: dict[str, dict] = {}
+        self._maint_frame: tk.Frame | None = None
+        self._maint_status: dict | None = None
+        self._pending_maintenance: dict | None = None
+        self._maintenance_job: str | None = None
+        self._maintenance_checking = False
+        self._maint_update_panel: tk.Frame | None = None
 
         self._setup_window()
         self._build_ui()
@@ -115,15 +122,32 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
             self._render_view(reset_scroll=False)
         self._refresh_undo()
         self._sync_buttons()
+
+        # Show the cached notice immediately on restart, then refresh it live.
+        cached = maintenance.load_cached() if maintenance.check_enabled() else None
+        if cached:
+            self._enter_maintenance(cached, fresh=False)
+
         self.root.after(50, self._drain_events)
         self.root.after(250, self._maybe_show_whats_new)
 
         if self.settings.get("auto_scan_last_folder") and self.settings.get("remember_last_folder", True):
             last_folder = self.settings.get("last_folder", "")
             if last_folder:
-                self.root.after(450, lambda path=last_folder: self._auto_scan(path))
+                self.root.after(450, lambda path=last_folder: self._auto_scan_if_idle(path))
+        if maintenance.check_enabled():
+            self.root.after(120, lambda: self._start_maintenance_check(silent=True))
         if self.settings.get("check_updates_on_startup", True):
             self.root.after(1200, lambda: self.check_updates(silent=True))
+
+    def _auto_scan_if_idle(self, path: str, attempt: int = 0) -> None:
+        """Auto-scan the remembered folder, but never while maintenance is active."""
+        if self._in_maintenance():
+            return
+        if maintenance.check_enabled() and self._maintenance_checking and attempt < 25:
+            self.root.after(200, lambda: self._auto_scan_if_idle(path, attempt + 1))
+            return
+        self._auto_scan(path)
 
     def _compute_initial_folder(self) -> Path:
         last = str(self.settings.get("last_folder", "") or "")
@@ -173,6 +197,7 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
 
         shell = tk.Frame(self.root, bg=self.c["bg"])
         shell.pack(fill="both", expand=True)
+        self._shell = shell
         sidebar = self._build_sidebar(shell)
         sidebar.pack(side="left", fill="y")
         sidebar.pack_propagate(False)
@@ -202,8 +227,8 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
         root = self.root
         root.bind("<F5>", lambda _e: self._shortcut_scan())
         root.bind("<F1>", self._on_f1)
-        root.bind("<Control-f>", lambda _e: self.focus_filter())
-        root.bind("<Control-F>", lambda _e: self.focus_filter())
+        root.bind("<Control-f>", lambda _e: self._shortcut_filter())
+        root.bind("<Control-F>", lambda _e: self._shortcut_filter())
         root.bind("<Control-Return>", lambda _e: self._shortcut_apply())
         root.bind_all("<MouseWheel>", self._on_mousewheel)
         for number, key in enumerate(("organize", "duplicates", "history", "settings"), start=1):
@@ -231,16 +256,23 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
             canvas.yview_scroll(delta, "units")
 
     def _shortcut_scan(self) -> str:
-        self.start_scan()
+        if not self._in_maintenance():
+            self.start_scan()
         return "break"
 
     def _shortcut_apply(self) -> str:
-        if self.page == "organize":
+        if not self._in_maintenance() and self.page == "organize":
             self.start_apply()
         return "break"
 
+    def _shortcut_filter(self) -> str:
+        if not self._in_maintenance():
+            self.focus_filter()
+        return "break"
+
     def _on_nav_key(self, key: str) -> str:
-        self._show_page(key)
+        if not self._in_maintenance():
+            self._show_page(key)
         return "break"
 
     def _page_header(self, parent: tk.Misc, title: str, subtitle: str, badge_text: str = "", badge_kind: str = "ok") -> tk.Frame:
@@ -514,6 +546,8 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
         if hasattr(self, "filter_entry"):
             self.filter_entry.config(state="normal" if not self.busy else "disabled")
         self._update_sel_label(selected)
+        if hasattr(self, "_pending_maintenance"):
+            self._maybe_enter_pending_maintenance()
 
     def _update_sel_label(self, selected: int) -> None:
         if not self.rows:
@@ -544,13 +578,18 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
         self.show_changelog()
         return "break"
 
-    def _maybe_show_whats_new(self) -> None:
+    def _maybe_show_whats_new(self, attempt: int = 0) -> None:
         """Open the changelog on the first launch after the app was updated."""
+        # Give the first maintenance check a moment to decide whether the
+        # screen is active, so What's new never pops over the maintenance gate.
+        if maintenance.check_enabled() and self._maintenance_checking and attempt < 30:
+            self.root.after(150, lambda: self._maybe_show_whats_new(attempt + 1))
+            return
         try:
             previous = prefs.take_upgrade(__version__)
         except Exception:  # noqa: BLE001 - never block startup over UI state
             previous = None
-        if previous:
+        if previous and not self._in_maintenance():
             self.show_changelog(upgraded_from=previous)
 
     def show_changelog(self, upgraded_from: str | None = None) -> tk.Toplevel | None:
@@ -741,6 +780,7 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
                     f"You're running v{__version__}. Updates are checked only when you open the app or press Check for updates."
                 )
             note.config(text=text)
+        self._sync_maintenance_update()
 
     def _sync_update_buttons(self) -> None:
         idle = not self.updating
@@ -871,6 +911,7 @@ class JanitorApp(SettingsMixin, HistoryMixin, DuplicatesMixin, OrganizeMixin):
         self._link_text = None
         self._style_update_link()
         self._sync_update_buttons()
+        self._maybe_enter_pending_maintenance()
         messagebox.showerror(
             "Update failed",
             f"{message}\n\nYou can keep using this version, or download the new one from the releases page.",

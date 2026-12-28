@@ -2,6 +2,23 @@
 
 All notable changes to Downloads Janitor are documented here, newest first. This file is bundled into the app: open **Changelog** in the sidebar (or press `F1`) to read it any time. Release pages: [GitHub Releases](https://github.com/HrazHub/downloads-janitor/releases).
 
+## [2.0.1] - 2026-12-28
+
+A small "maintenance gate" release: while the next big version is being prepared, every copy of v2.0.1 shows a friendly full-window **Under maintenance** notice instead of the workspace. No files, settings or undo history are touched.
+
+### Added
+
+- **Under-maintenance screen** — when the repository's `maintenance.json` has `"active": true`, the Aurora workspace is replaced by a full-window notice with the headline, message, expected return (*Back soon*) and the last-updated date. Updates to the notice appear live without releasing a new build.
+- **Remote switch with automatic refresh** — the app checks the notice at startup and every 30 seconds while maintenance is on (every 5 minutes otherwise). Setting `"active": false` in `maintenance.json` returns open apps to the normal workspace on their own, with no new download needed. The notice can also be edited remotely at any time (headline, message, ETA, updated date).
+- **Still able to update** — the maintenance screen has *Check status now*, *Check for updates* and *Changelog* controls, and when a newer release exists it offers *Install update* / *What's new* right on the screen. This means users can update straight from maintenance to the next big version when it ships.
+- **Restart-safe and offline-friendly** — the last active notice is cached in the app data folder, so restarting during maintenance keeps showing the screen immediately while refreshing in the background. If the status can't be reached, the app fails open and keeps working normally; a cache older than 24 hours is ignored so an offline install can never be stuck in maintenance forever.
+- **`JANITOR_MAINTENANCE_URL` override** — point the check at another URL (or a `file://` path) for testing. Source checkouts skip the remote check unless this override is set, so local development stays friction-free.
+
+### Changed
+
+- **Upgrade pop-up during maintenance** — after updating to this release, the last-run version is still recorded, but the *What's new* window waits until maintenance is over instead of popping up over the maintenance screen. The changelog is still available from the screen and with `F1`.
+- **Auto-scan waits for the status check** — if *Auto-scan that folder on launch* is enabled, the startup scan waits for the quick maintenance check and is skipped while maintenance is active.
+
 ## [2.0.0] - 2026-12-28
 
 The big one: a brand-new **Aurora** workspace with four pages, two themes and a dedicated home for duplicates and history. Every move is still a move — nothing is deleted, nothing is overwritten, and undo is one click away.

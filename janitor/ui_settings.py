@@ -401,6 +401,8 @@ class SettingsMixin:
 
     def _rebuild_ui(self, page: str | None = None) -> None:
         self._pending_theme_job = None
+        if self._in_maintenance():
+            return
         c = palette_for(self.theme_name)
         self.c = c
         path = self.path_var.get() if hasattr(self, "path_var") else str(self.initial_folder)

@@ -198,6 +198,9 @@ class ThemeTests(unittest.TestCase):
             "_build_settings_page",
             "_request_theme",
             "_show_page",
+            "_enter_maintenance",
+            "_exit_maintenance",
+            "_start_maintenance_check",
         ):
             self.assertTrue(hasattr(gui.JanitorApp, attr), attr)
         for helper in ("view_rows", "row_values", "row_tags", "plan_breakdown"):
