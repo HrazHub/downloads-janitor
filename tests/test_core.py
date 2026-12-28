@@ -340,7 +340,9 @@ class HistoryTests(JanitorTestCase):
         self.assertEqual(len(runs), 2)
         self.assertEqual([run["count"] for run in runs], [2, 1])
         self.assertEqual([run["bytes"] for run in runs], [4, 1])
-        self.assertTrue(all(run["folder"] == str(self.downloads) for run in runs))
+        # validate_folder() resolves the path (expands 8.3 names on CI runners).
+        resolved = core.validate_folder(self.downloads)
+        self.assertTrue(all(Path(run["folder"]) == resolved for run in runs))
         self.assertTrue(all(run["id"] for run in runs))
         self.assertEqual(core.undo_info()["id"], runs[0]["id"])
 
