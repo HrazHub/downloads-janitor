@@ -87,6 +87,7 @@ class PlanItem:
     dst: Path
     size: int
     note: str = ""
+    keeper: str = ""     # for duplicates: file name of the copy that is kept
 
     def to_dict(self) -> dict:
         return {
@@ -96,6 +97,7 @@ class PlanItem:
             "dst": str(self.dst),
             "size": self.size,
             "note": self.note,
+            "keeper": self.keeper,
         }
 
     @classmethod
@@ -107,6 +109,7 @@ class PlanItem:
             dst=Path(data["dst"]),
             size=int(data["size"]),
             note=data.get("note", ""),
+            keeper=data.get("keeper", ""),
         )
 
 
@@ -118,6 +121,7 @@ class ScanResult:
     untouched: int = 0        # files deliberately left alone
     organize_count: int = 0
     duplicate_count: int = 0
+    duplicate_groups: int = 0
     total_bytes: int = 0
     group_by: str = "type"    # "type" (category folders) or "month" (YYYY-MM folders)
 
@@ -341,6 +345,7 @@ def scan_folder(
                     dst=dst,
                     size=size,
                     note=f"same content as {keeper.name}",
+                    keeper=keeper.name,
                 )
             )
             continue
@@ -363,8 +368,38 @@ def scan_folder(
     result.items = organized + duplicates
     result.organize_count = len(organized)
     result.duplicate_count = len(duplicates)
+    result.duplicate_groups = len({item.keeper for item in duplicates if item.keeper})
     result.total_bytes = sum(item.size for item in result.items)
     return result
+
+
+def duplicate_groups(result: ScanResult) -> list[dict]:
+    """Group a scan's duplicate items by the copy that will be kept.
+
+    Each group is a dict with ``keeper`` (file name), ``copies`` (the
+    :class:`PlanItem` objects that would be set aside), ``count`` and
+    ``bytes`` (combined size of those copies). Groups are sorted by keeper
+    name, case-insensitively.
+    """
+    grouped: dict[str, list[PlanItem]] = {}
+    for item in result.items:
+        if item.action != "duplicate":
+            continue
+        keeper = item.keeper
+        if not keeper and item.note.startswith("same content as "):
+            keeper = item.note[len("same content as "):]
+        grouped.setdefault(keeper or "?", []).append(item)
+    groups = [
+        {
+            "keeper": keeper,
+            "copies": copies,
+            "count": len(copies),
+            "bytes": sum(copy.size for copy in copies),
+        }
+        for keeper, copies in grouped.items()
+    ]
+    groups.sort(key=lambda group: group["keeper"].lower())
+    return groups
 
 
 # --------------------------------------------------------------------------
@@ -403,11 +438,47 @@ def undo_info() -> dict | None:
         return None
     last = runs[-1]
     return {
+        "id": str(last.get("id", "")),
         "count": len(last.get("moves", [])),
         "bytes": sum(int(m.get("size", 0)) for m in last.get("moves", [])),
         "folder": last.get("folder", ""),
         "ts": float(last.get("ts", 0.0)),
     }
+
+
+def history() -> list[dict]:
+    """All saved runs, newest first, with their moves (for the History page).
+
+    The journal can contain at most :data:`MAX_JOURNAL_RUNS` entries. A corrupt
+    or missing journal yields an empty list.
+    """
+    result: list[dict] = []
+    for run in reversed(_load_journal()):
+        raw_moves = run.get("moves", [])
+        moves: list[dict] = []
+        for move in raw_moves:
+            if not isinstance(move, dict):
+                continue
+            moves.append(
+                {
+                    "src": str(move.get("src", "")),
+                    "dst": str(move.get("dst", "")),
+                    "action": str(move.get("action", "organize")),
+                    "category": str(move.get("category", "")),
+                    "size": int(move.get("size", 0) or 0),
+                }
+            )
+        result.append(
+            {
+                "id": str(run.get("id", "")),
+                "ts": float(run.get("ts", 0.0) or 0.0),
+                "folder": str(run.get("folder", "")),
+                "count": len(moves),
+                "bytes": sum(move["size"] for move in moves),
+                "moves": moves,
+            }
+        )
+    return result
 
 
 # --------------------------------------------------------------------------

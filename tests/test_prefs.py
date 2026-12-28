@@ -80,5 +80,69 @@ class CorruptAndUnwritableStateTests(PrefsTestCase):
         self.assertIsNone(prefs.take_upgrade("1.0.2"))  # save fails silently
 
 
+class SettingsTests(PrefsTestCase):
+    def test_defaults_when_nothing_is_saved(self):
+        self.assertEqual(prefs.load_settings(), prefs.DEFAULTS)
+        self.assertEqual(prefs.get_setting("theme"), "light")
+        self.assertTrue(prefs.get_setting("check_updates_on_startup"))
+        self.assertFalse(prefs.get_setting("compact_rows"))
+        self.assertEqual(prefs.get_setting("missing_key", "fallback"), "fallback")
+
+    def test_set_setting_merges_without_touching_other_keys(self):
+        prefs.take_upgrade("1.0.3")
+        prefs.set_setting("theme", "midnight")
+        prefs.set_setting("compact_rows", True)
+        state = prefs.load_state()
+        self.assertEqual(state["last_version"], "1.0.3")
+        self.assertEqual(state["theme"], "midnight")
+        self.assertTrue(state["compact_rows"])
+        settings = prefs.load_settings()
+        self.assertEqual(settings["theme"], "midnight")
+        self.assertTrue(settings["compact_rows"])
+        self.assertEqual(settings["last_group_by"], "type")
+        self.assertEqual(prefs.load_state()["last_version"], "1.0.3")
+
+    def test_load_settings_sanitises_bad_values(self):
+        prefs.save_state(
+            {
+                "theme": "neon",
+                "last_group_by": "week",
+                "last_folder": 42,
+                "compact_rows": 1,
+                "remember_last_folder": 0,
+                "check_updates_on_startup": "yes",
+                "auto_scan_last_folder": None,
+                "last_version": "2.0.0",
+                "future_key": {"kept": True},
+            }
+        )
+        settings = prefs.load_settings()
+        self.assertEqual(settings["theme"], "light")
+        self.assertEqual(settings["last_group_by"], "type")
+        self.assertEqual(settings["last_folder"], "")
+        self.assertTrue(settings["compact_rows"])
+        self.assertFalse(settings["remember_last_folder"])
+        self.assertTrue(settings["check_updates_on_startup"])
+        self.assertFalse(settings["auto_scan_last_folder"])
+        self.assertNotIn("future_key", settings)
+        self.assertNotIn("last_version", settings)
+        # Unknown keys stay in the raw state so newer builds keep their data.
+        self.assertEqual(prefs.load_state()["future_key"], {"kept": True})
+
+    def test_every_valid_theme_and_group_survives_load(self):
+        for theme in prefs.VALID_THEMES:
+            prefs.set_setting("theme", theme)
+            self.assertEqual(prefs.load_settings()["theme"], theme)
+        prefs.set_setting("last_group_by", "month")
+        self.assertEqual(prefs.load_settings()["last_group_by"], "month")
+
+    def test_settings_round_trip_even_when_folder_is_missing(self):
+        prefs.set_setting("last_folder", str(self.tmp / "gone"))
+        prefs.set_setting("auto_scan_last_folder", True)
+        settings = prefs.load_settings()
+        self.assertEqual(settings["last_folder"], str(self.tmp / "gone"))
+        self.assertTrue(settings["auto_scan_last_folder"])
+
+
 if __name__ == "__main__":
     unittest.main()

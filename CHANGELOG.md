@@ -1,6 +1,29 @@
 # Changelog
 
-All notable changes to Downloads Janitor are documented here, newest first. This file is bundled into the app: open **Changelog** in the header (or press `F1`) to read it any time. Release pages: [GitHub Releases](https://github.com/HrazHub/downloads-janitor/releases).
+All notable changes to Downloads Janitor are documented here, newest first. This file is bundled into the app: open **Changelog** in the sidebar (or press `F1`) to read it any time. Release pages: [GitHub Releases](https://github.com/HrazHub/downloads-janitor/releases).
+
+## [2.0.0] - 2026-12-28
+
+The big one: a brand-new **Aurora** workspace with four pages, two themes and a dedicated home for duplicates and history. Every move is still a move — nothing is deleted, nothing is overwritten, and undo is one click away.
+
+### Added
+
+- **New Aurora interface** — a dark navigation sidebar with four pages: *Organize*, *Duplicates*, *History* and *Settings*. The Organize page now has a folder card, live stat tiles (files scanned, planned moves, duplicates, space to move), a searchable and sortable plan table, a *Plan breakdown* panel with destination bars, and a bottom action bar for Apply, Open folder and Undo.
+- **Daylight and Midnight themes** — pick a light palette (*Daylight*) or a low-glare dark palette (*Midnight*) on the Settings page. Changes apply immediately across every page, the plan table and the changelog window, and the choice is remembered in `ui_state.json`.
+- **Duplicate studio page** — exact copies are grouped by the file that is kept. Each group shows its keeper, the copies to set aside, combined size and destination. *Set aside duplicates* applies just the duplicate rows from the current plan, leaving your ticked or unticked choices in Organize untouched.
+- **Activity history page** — every applied run is listed newest first with when it ran, its folder, move count, size and status. Selecting a run shows each move (source → destination and whether it was organized or set aside), and *Undo latest run* restores it from the same page.
+- **Settings page** — theme previews, *Compact table rows*, *Check for updates on startup*, *Remember my last folder*, *Auto-scan that folder on launch*, shortcuts for opening the app data and update cache folders, version/About details and a keyboard shortcut cheat sheet.
+- **Plan filters and group modes** — *File type* and *Month (YYYY-MM)* are now pill controls on the folder card; *All*, *Moves* and *Duplicates* filter chips show live counts next to the search box.
+- **More shortcuts** — `F5` scans, `Ctrl+F` jumps to search, `Ctrl+Enter` applies the selected moves, `Alt+1`…`Alt+4` switch pages, and `F1` opens the changelog. Buttons are reachable with Tab and activate with Enter or Space.
+- **Duplicate keeper metadata** — `PlanItem` and scan results now record which file is kept for each duplicate group (`keeper`), so the interface can group copies without re-hashing. `core.duplicate_groups()` and `core.history()` expose this safely to the UI.
+
+### Changed
+
+- **Sidebar navigation and status** — the old top header is replaced by the sidebar brand, page list, update link, Changelog link and an offline/moves-only badge. The update banner still appears above the content when a release is ready, and *What's new* still opens automatically on the first launch after an update, now styled with the active theme.
+- **Plan summary and tables** — stat tiles, the selection counter, the breakdown panel and the Duplicates button label all update as rows are ticked. The plan table keeps chunked rendering for large folders, fits more columns on screen, and scrolls horizontally when needed; compact rows switch between 36 px and 30 px.
+- **Settings persistence** — `janitor/prefs.py` gains `get_setting`, `set_setting` and `load_settings` over the existing `ui_state.json`. Invalid themes or group modes fall back to defaults, flags are normalised to booleans, unknown keys and the last-run version are preserved, and writes stay best-effort and offline.
+- **History and undo are journal-safe** — the journal format is unchanged apart from adding a run `id` and keeper data; older journals and plan files without those fields still load, and corrupt or missing journals simply yield no history.
+- **Theme-aware changelog** — the *Changelog* / *What's new* window uses the active palette and the same inline styling as before, with its header now pointing at the sidebar link.
 
 ## [1.0.3] - 2026-12-28
 

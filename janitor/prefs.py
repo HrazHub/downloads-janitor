@@ -13,6 +13,17 @@ from pathlib import Path
 from . import core
 
 STATE_FILE = "ui_state.json"
+DEFAULT_THEME = "light"
+VALID_THEMES = ("light", "midnight")
+DEFAULTS: dict = {
+    "theme": DEFAULT_THEME,
+    "check_updates_on_startup": True,
+    "remember_last_folder": True,
+    "auto_scan_last_folder": False,
+    "compact_rows": False,
+    "last_group_by": "type",
+    "last_folder": "",
+}
 
 
 def state_path() -> Path:
@@ -36,6 +47,38 @@ def save_state(state: dict) -> None:
         path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
     except OSError:
         pass
+
+
+def get_setting(key: str, default=None):
+    """Return one persisted setting, falling back to a known default."""
+    fallback = DEFAULTS.get(key, default)
+    value = load_state().get(key, fallback)
+    return fallback if value is None else value
+
+
+def set_setting(key: str, value) -> None:
+    """Persist one setting without touching the others (best-effort)."""
+    state = load_state()
+    state[key] = value
+    save_state(state)
+
+
+def load_settings() -> dict:
+    """All settings merged over :data:`DEFAULTS`, with values sanity-checked."""
+    state = load_state()
+    settings = dict(DEFAULTS)
+    for key in DEFAULTS:
+        if key in state:
+            settings[key] = state[key]
+    if settings.get("theme") not in VALID_THEMES:
+        settings["theme"] = DEFAULT_THEME
+    if settings.get("last_group_by") not in ("type", "month"):
+        settings["last_group_by"] = "type"
+    for flag in ("check_updates_on_startup", "remember_last_folder", "auto_scan_last_folder", "compact_rows"):
+        settings[flag] = bool(settings.get(flag))
+    if not isinstance(settings.get("last_folder"), str):
+        settings["last_folder"] = ""
+    return settings
 
 
 def take_upgrade(current_version: str) -> str | None:

@@ -12,6 +12,18 @@ from pathlib import Path
 from janitor import core
 
 
+def json_loads(path: Path) -> dict:
+    import json
+
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def json_dumps(data: dict) -> str:
+    import json
+
+    return json.dumps(data)
+
+
 class JanitorTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="janitor_test_"))
@@ -119,6 +131,48 @@ class ScanTests(JanitorTestCase):
         plan = core.scan_folder(self.downloads)
         self.assertEqual(plan.items, [])
         self.assertEqual(plan.scanned, 0)
+
+    def test_duplicate_groups_expose_keeper_and_copies(self) -> None:
+        self.make("original.jpg", b"same", mtime=1_600_000_000)
+        self.make("copy one.jpg", b"same", mtime=1_600_000_100)
+        self.make("copy two.jpg", b"same", mtime=1_600_000_200)
+        self.make("alpha.txt", b"pair", mtime=1_600_000_000)
+        self.make("beta.txt", b"pair", mtime=1_600_000_050)
+        plan = core.scan_folder(self.downloads)
+        self.assertEqual(plan.duplicate_count, 3)
+        self.assertEqual(plan.duplicate_groups, 2)
+        groups = core.duplicate_groups(plan)
+        self.assertEqual([group["keeper"] for group in groups], ["alpha.txt", "original.jpg"])
+        by_keeper = {group["keeper"]: group for group in groups}
+        self.assertEqual(by_keeper["original.jpg"]["count"], 2)
+        self.assertEqual(by_keeper["original.jpg"]["bytes"], 8)
+        self.assertEqual(
+            sorted(copy.src.name for copy in by_keeper["original.jpg"]["copies"]),
+            ["copy one.jpg", "copy two.jpg"],
+        )
+        duplicates = {item.src.name: item for item in plan.items if item.action == "duplicate"}
+        self.assertEqual(duplicates["copy two.jpg"].keeper, "original.jpg")
+        self.assertEqual(duplicates["beta.txt"].keeper, "alpha.txt")
+        organized = [item for item in plan.items if item.action == "organize"]
+        self.assertTrue(all(item.keeper == "" for item in organized))
+
+    def test_duplicate_groups_fall_back_to_note_and_serialise_keeper(self) -> None:
+        self.make("a.bin", b"blob", mtime=100)
+        self.make("b.bin", b"blob", mtime=200)
+        plan = core.scan_folder(self.downloads)
+        duplicate = next(item for item in plan.items if item.action == "duplicate")
+        legacy = core.PlanItem(
+            "duplicate", "Duplicate", duplicate.src, duplicate.dst, duplicate.size, note="same content as a.bin"
+        )
+        groups = core.duplicate_groups(core.ScanResult(folder=self.downloads, items=[legacy]))
+        self.assertEqual(groups[0]["keeper"], "a.bin")
+        self.assertEqual(core.duplicate_groups(core.ScanResult(folder=self.downloads)), [])
+
+        data = duplicate.to_dict()
+        self.assertEqual(data["keeper"], "a.bin")
+        self.assertEqual(core.PlanItem.from_dict(data), duplicate)
+        without_keeper = {key: value for key, value in data.items() if key != "keeper"}
+        self.assertEqual(core.PlanItem.from_dict(without_keeper).keeper, "")
 
 
 class ValidationTests(JanitorTestCase):
@@ -270,6 +324,60 @@ class ApplyUndoTests(JanitorTestCase):
         self.assertEqual(core.human_size(1023), "1023 B")
         self.assertEqual(core.human_size(1024), "1.0 KB")
         self.assertEqual(core.human_size(5 * 1024 * 1024), "5.0 MB")
+
+
+class HistoryTests(JanitorTestCase):
+    def test_history_lists_runs_newest_first_with_moves(self) -> None:
+        self.make("a.png", b"a")
+        first = core.apply_items(self.downloads, core.scan_folder(self.downloads).items)
+        self.assertEqual(first.moved, 1)
+        self.make("b.pdf", b"bb")
+        self.make("c.txt", b"cc")
+        second = core.apply_items(self.downloads, core.scan_folder(self.downloads).items)
+        self.assertEqual(second.moved, 2)
+
+        runs = core.history()
+        self.assertEqual(len(runs), 2)
+        self.assertEqual([run["count"] for run in runs], [2, 1])
+        self.assertEqual([run["bytes"] for run in runs], [4, 1])
+        self.assertTrue(all(run["folder"] == str(self.downloads) for run in runs))
+        self.assertTrue(all(run["id"] for run in runs))
+        self.assertEqual(core.undo_info()["id"], runs[0]["id"])
+
+        moves = {Path(move["src"]).name: move for move in runs[0]["moves"]}
+        self.assertEqual(set(moves), {"b.pdf", "c.txt"})
+        self.assertEqual(moves["b.pdf"]["action"], "organize")
+        self.assertEqual(moves["b.pdf"]["size"], 2)
+        self.assertEqual(Path(moves["b.pdf"]["dst"]).parent.name, "Documents")
+
+        core.undo_last()
+        remaining = core.history()
+        self.assertEqual([run["id"] for run in remaining], [runs[1]["id"]])
+        core.undo_last()
+        self.assertEqual(core.history(), [])
+
+    def test_history_keeps_duplicate_action_and_skips_bad_moves(self) -> None:
+        self.make("one.txt", b"same", mtime=100)
+        self.make("two.txt", b"same", mtime=200)
+        plan = core.scan_folder(self.downloads)
+        core.apply_items(self.downloads, plan.items)
+        runs = core.history()
+        self.assertEqual(runs[0]["count"], 2)
+        actions = {Path(move["src"]).name: move["action"] for move in runs[0]["moves"]}
+        self.assertEqual(actions, {"one.txt": "organize", "two.txt": "duplicate"})
+
+        journal = self.data / "journal.json"
+        data = json_loads(journal)
+        data["runs"][0]["moves"].append("not a move")
+        journal.write_text(json_dumps(data), encoding="utf-8")
+        cleaned = core.history()
+        self.assertEqual(cleaned[0]["count"], 2)
+
+    def test_history_on_missing_or_corrupt_journal(self) -> None:
+        self.assertEqual(core.history(), [])
+        self.data.mkdir(parents=True, exist_ok=True)
+        (self.data / "journal.json").write_text("{broken", encoding="utf-8")
+        self.assertEqual(core.history(), [])
 
 
 class MonthGroupingTests(JanitorTestCase):
